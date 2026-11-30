@@ -1,0 +1,30 @@
+{
+  "pluginmetadataversion": 2,
+  "name": "Struct Merge",
+  "type": [
+    "helper"
+  ],
+  "api": [
+    "python3"
+  ],
+  "description": "Merge duplicate structs with conflict resolution",
+  "longdescription": "Merge duplicate structure definitions, resolve the members on which they disagree, and retype everything that used the merged structures.\n\n## Commands (Plugins > Struct Merge)\n\n- **Find Duplicate Structures**: numbered groups of identical, same-layout and similar structures (different sizes or members, but likely one object: agreeing members, compatible types, consistent names), with the score and shared members of each similar group.\n- **Compare Structures...**: member-by-member comparison; typedefs such as DWORD and uint32_t match, and an inline structure equals the same members written out.\n- **Merge Structures...** / **Merge Duplicate Group...**: merge into the structure you keep (structures can be chosen or left out by name pattern), with a preview, a confirmation that lists the conflicts apart from the differences reconciled without loss, and one undo step.\n- **Preview Merge...** / **Apply Previewed Merge**: look at the preview first, apply it later.\n- **Merge Into Structure at Cursor...** / **Compare Structure at Cursor With...**: start from the data variable or expression under the cursor.\n- **Show Merge History**: the merges done in the database.\n\n## What a merge does\n\nConflicts are resolved by a policy (prefer named members, prefer wider members, or union on conflict), asked only when members disagree; any conflict can also be resolved individually. Duplicate structures that the merged ones refer to can be merged in the same step. Members and base structures of other structures, typedefs, data variables, function types, call-site type adjustments and local variables are retyped; the merged structures are removed only when nothing refers to them any more. Places whose size would overlap a neighbour are reported before anything changes.\n\nSettings are under Struct Merge in the settings view. See README.md for the details.",
+  "license": {
+    "name": "MIT",
+    "text": "MIT License\n\nCopyright (c) 2026 Kazuma Matsumoto\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n"
+  },
+  "platforms": [
+    "Darwin",
+    "Linux",
+    "Windows"
+  ],
+  "installinstructions": {
+    "Darwin": "Install via the Extension Manager (Plugins > Manage Extensions).",
+    "Linux": "Install via the Extension Manager (Plugins > Manage Extensions).",
+    "Windows": "Install via the Extension Manager (Plugins > Manage Extensions)."
+  },
+  "dependencies": {},
+  "version": "1.0.0",
+  "author": "Kazuma Matsumoto",
+  "minimumbinaryninjaversion": 10601
+}

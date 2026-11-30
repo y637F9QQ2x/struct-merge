@@ -1,0 +1,188 @@
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from struct_merge.core import history as history_module
+from struct_merge.core.errors import ModelError, ParseError
+from struct_merge.core.history import HISTORY_VERSION, MergeRecord, append_record, dumps_history, loads_history
+from struct_merge.core.limits import MAX_HISTORY_RECORDS, MAX_HISTORY_TEXT
+
+
+def record(**changes) -> MergeRecord:
+    fields = dict(
+        target="Node",
+        sources=["struct_2", "struct_7"],
+        policy="prefer_named",
+        size=0x20,
+        members=5,
+        conflicts=2,
+        sites=17,
+        removed=["struct_2", "struct_7"],
+    )
+    fields.update(changes)
+    return MergeRecord(**fields)
+
+
+def test_round_trip():
+    records = [record(), record(target="名前", sources=["a::b<int>"], policy="union_on_conflict", removed=[])]
+    text = dumps_history(records)
+    assert text.isascii() and loads_history(text) == records
+    assert loads_history(text.encode("utf-8")) == records
+    assert dumps_history(loads_history(text)) == text
+    assert dumps_history([]) == '{"records":[],"version":3}' and loads_history(dumps_history([])) == []
+
+
+def test_serialization_is_deterministic():
+    assert dumps_history([record()]) == dumps_history([record()])
+    parsed = json.loads(dumps_history([record()]))
+    assert parsed["version"] == HISTORY_VERSION and parsed["records"][0]["target"] == "Node"
+
+
+def test_append_record_keeps_the_newest():
+    records = [record(size=i) for i in range(5)]
+    kept = append_record(records, record(size=99), limit=3)
+    assert [r.size for r in kept] == [3, 4, 99]
+    assert len(append_record([], record())) == 1
+    with pytest.raises(ModelError):
+        append_record([], "x")  # type: ignore[arg-type]
+    with pytest.raises(ModelError):
+        append_record([], record(), limit=0)
+
+
+@pytest.mark.parametrize(
+    "changes, message",
+    [
+        (dict(target=""), "empty"),
+        (dict(sources="abc"), "list of names"),
+        (dict(sources=[""]), "empty"),
+        (dict(sources=["x"] * 300), "more than"),
+        (dict(policy="other"), "policy"),
+        (dict(size=-1), "size"),
+        (dict(members=True), "integer"),
+        (dict(conflicts=1.0), "integer"),
+        (dict(reconciled=-1), "reconciled"),
+        (dict(reconciled=True), "integer"),
+        (dict(sites=-5), "rewritten"),
+        (dict(removed=[3]), "string"),
+    ],
+)
+def test_record_validation(changes, message):
+    with pytest.raises(ModelError, match=message):
+        record(**changes)
+
+
+def test_dumps_rejects_bad_input(monkeypatch):
+    with pytest.raises(ModelError):
+        dumps_history(["record"])  # type: ignore[list-item]
+    with pytest.raises(ModelError, match="more than"):
+        dumps_history([record()] * (MAX_HISTORY_RECORDS + 1))
+    monkeypatch.setattr(history_module, "MAX_HISTORY_TEXT", 50)
+    with pytest.raises(ModelError, match="too large"):
+        dumps_history([record()])
+
+
+VALID = dumps_history([record()])
+
+
+@pytest.mark.parametrize(
+    "text, message",
+    [
+        (None, "not text"),
+        (42, "not text"),
+        ("", "not valid JSON"),
+        ("{", "not valid JSON"),
+        (b"\xff\xfe", "not UTF-8"),
+        ("[" * 40 + "]" * 40, "nested too deeply"),
+        ('{"version":1,"records":[],"x":NaN}', "invalid number"),
+        ('{"version":1,"version":1,"records":[]}', "repeats the key"),
+        ("[]", "unknown layout"),
+        ('{"version":1}', "unknown layout"),
+        ('{"version":"1","records":[]}', "version must be an integer"),
+        ('{"version":true,"records":[]}', "version must be an integer"),
+        ('{"version":4,"records":[]}', "unsupported history version 4"),
+        ('{"version":0,"records":[]}', "unsupported history version 0"),
+        ('{"version":1,"records":{}}', "must be a list"),
+        ('{"version":1,"records":[1]}', "must be an object"),
+        ('{"version":1,"records":[{"target":"x"}]}', "keys differ"),
+        (VALID.replace('"size":32', '"size":-3'), "invalid history record"),
+        (VALID.replace('"size":32', '"size":' + "9" * 5000), "not valid JSON|invalid history record"),
+        (VALID.replace('"policy":"prefer_named"', '"policy":[]'), "invalid history record"),
+        (VALID.replace('"target":"Node"', '"target":"Node","extra":1'), "keys differ"),
+    ],
+)
+def test_loads_rejects_malformed_history(text, message):
+    with pytest.raises(ParseError, match=message):
+        loads_history(text)
+
+
+def test_loads_rejects_oversized_input(monkeypatch):
+    monkeypatch.setattr(history_module, "MAX_HISTORY_TEXT", 10)
+    with pytest.raises(ParseError, match="too large"):
+        loads_history(VALID)
+    with pytest.raises(ParseError, match="too large"):
+        loads_history(VALID.encode())
+    monkeypatch.setattr(history_module, "MAX_HISTORY_TEXT", MAX_HISTORY_TEXT)
+    two = dumps_history([record(), record()])
+    monkeypatch.setattr(history_module, "MAX_HISTORY_RECORDS", 1)
+    with pytest.raises(ParseError, match="more than 1"):
+        loads_history(two)
+
+
+def test_nesting_check_ignores_brackets_inside_strings():
+    text = dumps_history([record(target="[" * 100 + '"\\' + "{" * 100)])
+    assert loads_history(text)[0].target.startswith("[[[")
+
+
+def test_version_1_histories_are_still_read():
+    v1 = (
+        '{"records":[{"conflicts":2,"members":5,"policy":"prefer_named","removed":["struct_2"],'
+        '"sites":17,"size":32,"sources":["struct_2"],"target":"Node"}],"version":1}'
+    )
+    (old,) = loads_history(v1)
+    assert (old.target, old.time, old.reconciled) == ("Node", "", 0)
+    assert '"version":3' in dumps_history([old]) and '"time":""' in dumps_history([old])
+    with pytest.raises(ParseError, match="keys differ"):
+        loads_history(v1.replace('"target":"Node"', '"target":"Node","time":""'))  # v1 records have no time
+    with pytest.raises(ParseError, match="keys differ"):
+        loads_history(v1.replace('"version":1', '"version":2'))  # v2 records need it
+
+
+@pytest.mark.parametrize("time", ["2026-11-29T10:15:00+00:00", "2026-11-29T10:15:00Z", "2026-11-29T10:15:00.123456",
+                                  ""])
+def test_record_times(time):
+    assert loads_history(dumps_history([record(time=time)]))[0].time == time
+
+
+@pytest.mark.parametrize("time, message", [("yesterday", "ISO 8601"), ("2026-11-29", "ISO 8601"), (5, "string"),
+                                           ("2" * 50, "longer")])
+def test_record_time_validation(time, message):
+    with pytest.raises(ModelError, match=message):
+        record(time=time)
+
+
+def test_policy_may_be_empty_when_none_was_needed():
+    assert loads_history(dumps_history([record(policy="")]))[0].policy == ""
+
+
+def test_version_2_histories_are_read_without_reconciled_counts():
+    v2 = (
+        '{"records":[{"conflicts":2,"members":5,"policy":"","removed":[],"sites":3,"size":16,'
+        '"sources":["struct_2"],"target":"Node","time":"2026-11-29T10:15:00+00:00"}],"version":2}'
+    )
+    (old,) = loads_history(v2)
+    assert (old.conflicts, old.reconciled, old.time) == (2, 0, "2026-11-29T10:15:00+00:00")
+    with pytest.raises(ParseError, match="keys differ"):
+        loads_history(v2.replace('"target":"Node"', '"target":"Node","reconciled":0'))  # v2 records have none
+    with pytest.raises(ParseError, match="keys differ"):
+        loads_history(v2.replace('"version":2', '"version":3'))  # v3 records need it
+
+
+def test_reconciled_counts_round_trip():
+    stored = record(conflicts=0, reconciled=4)
+    text = dumps_history([stored])
+    assert '"reconciled":4' in text and '"version":3' in text
+    assert loads_history(text) == [stored]
+    with pytest.raises(ParseError, match="invalid history record"):
+        loads_history(text.replace('"reconciled":4', '"reconciled":-4'))

@@ -83,7 +83,7 @@ def test_metadata_version_and_api(manifest):
 def test_version(manifest):
     version = manifest["version"]
     assert VERSION_RE.fullmatch(version)
-    assert version == "1.0.0" == __version__
+    assert version == "1.0.1" == __version__
 
 
 def test_types(manifest):
@@ -92,11 +92,15 @@ def test_types(manifest):
     assert types == ["helper"]
 
 
+INSTALL_TEXT = "Install via the Extension Manager (Plugins > Manage Extensions)."
+
+
 def test_platforms_and_install_instructions(manifest):
     assert manifest["platforms"] == PLATFORMS
     instructions = manifest["installinstructions"]
     assert sorted(instructions) == PLATFORMS
     assert all(isinstance(text, str) and text.strip() for text in instructions.values())
+    assert all(text == INSTALL_TEXT for text in instructions.values())
 
 
 def test_name(manifest):
@@ -117,6 +121,19 @@ def test_descriptions(manifest):
     for command in ("Find Duplicate Structures", "Compare Structures...", "Merge Structures...",
                     "Merge Duplicate Group...", "Preview Merge...", "Apply Previewed Merge", "Show Merge History"):
         assert command in long, command
+
+
+def test_long_description_is_markdown_for_the_extension_manager(manifest):
+    long = manifest["longdescription"]
+    assert "\n## Features\n" in long and "\n## Usage\n" in long and "`Plugins > Struct Merge`" in long
+    for command in ("Merge Into Structure at Cursor...", "Compare Structure at Cursor With..."):
+        assert command in long, command
+    # The Extension Manager shows this text instead of the README: no links that only work in the repository.
+    for target in re.findall(r"\]\(([^)]*)\)", long):
+        assert target.startswith("https://"), target
+    lowered = long.lower()
+    for phrase in ("kazuma", "c:/", "c:\\", "/users/", "/" + "home/", "co-authored", "generated with"):
+        assert phrase not in lowered, phrase
 
 
 def test_license(manifest):
@@ -165,3 +182,26 @@ def test_pytest_configuration():
     assert "[tool.pytest.ini_options]" in text
     assert 'testpaths = ["tests"]' in text
     assert 'addopts = "--import-mode=importlib -q"' in text
+
+
+def test_coverage_is_enforced():
+    text = _read("pyproject.toml")
+    assert text.startswith("# Struct Merge is a Binary Ninja plugin, not an installable Python distribution.")
+    assert "[tool.coverage.report]" in text and "fail_under = 90" in text
+    assert 'include = ["struct_merge/core/*"]' in text and "branch = true" in text
+
+
+def test_line_endings_are_normalized():
+    assert _read(".gitattributes") == "* text=auto eol=lf\n"
+
+
+def test_ci_matrix():
+    workflow = _read(os.path.join(".github", "workflows", "ci.yml"))
+    assert "fail-fast: false" in workflow
+    assert "os: [ubuntu-latest, windows-latest, macos-latest]" in workflow
+    assert 'python-version: ["3.10", "3.11", "3.12", "3.13"]' in workflow
+    assert "python -m coverage run -m pytest tests/" in workflow and "python -m coverage report" in workflow
+
+
+def test_release_workflow_is_the_sample_one():
+    assert "Vector35/plugin_actions@v1" in _read(os.path.join(".github", "workflows", "release.yml"))

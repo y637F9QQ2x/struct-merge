@@ -20,11 +20,12 @@ member, data variable or stack variable are marked with a ``problem``.
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
-from .checks import check_int, check_text
+from .checks import check_int, check_text, poll_cancelled
 from .errors import ModelError, RewriteError
 from .limits import (
     MAX_KEY_ITEMS,
@@ -258,6 +259,7 @@ def build_rewrite_plan(
     incomplete: Iterable[str] = (),
     extra: Iterable = (),
     kept_usages: Iterable[Usage] = (),
+    cancelled: Optional[Callable[[], bool]] = None,
 ) -> RewritePlan:
     """Plan the rewrite that replaces ``source_names`` with ``merged.name``.
 
@@ -267,6 +269,8 @@ def build_rewrite_plan(
     structure changes size). ``incomplete`` names types that could not be fully
     examined (they are mentioned in the warnings). ``extra`` lists further merges
     done in the same operation as ``(merged StructDef, source names)`` pairs.
+    ``cancelled`` is polled while the types and usages are examined;
+    :class:`.errors.Cancelled` is raised when it returns True.
     """
     if not isinstance(merged, StructDef):
         raise RewriteError("build_rewrite_plan needs the merged StructDef")
@@ -302,12 +306,14 @@ def build_rewrite_plan(
     old_widths = {name: graph.width_of(name) for name in mapping}
     sites: list[RewriteSite] = []
     if mapping:
-        for named in graph:
+        for number, named in enumerate(graph):
+            poll_cancelled(cancelled, number)
             if named.name in mapping or named.name in targets:
                 continue
             _named_sites(named, mapping, old_widths, new_widths, sites)
         count = 0
         for usage in usages:
+            poll_cancelled(cancelled, count)
             count += 1
             if count > MAX_USAGES:
                 raise RewriteError(f"more than {MAX_USAGES} usages")
@@ -323,7 +329,7 @@ def build_rewrite_plan(
                 if len(sites) > MAX_SITES:
                     raise RewriteError(f"more than {MAX_SITES} places refer to the merged structures")
     sites.sort(key=_site_order)
-    embeds = _embeds(graph, targets, mapping, kept_usages)
+    embeds = _embeds(graph, targets, mapping, kept_usages, cancelled)
 
     old = list(mapping)
     warnings = []
@@ -370,7 +376,8 @@ def _size_change(graph: TypeGraph, merged: StructDef) -> int:
     return 0 if width is None else merged.size - width
 
 
-def _embeds(graph: TypeGraph, targets: dict, mapping: dict, kept_usages: Iterable[Usage]) -> list:
+def _embeds(graph: TypeGraph, targets: dict, mapping: dict, kept_usages: Iterable[Usage],
+            cancelled: Optional[Callable[[], bool]] = None) -> list:
     """Places that embed a kept structure by value whose merged size differs from its old one."""
     deltas = {name: _size_change(graph, struct) for name, struct in targets.items()}
     deltas = {name: delta for name, delta in deltas.items() if delta}
@@ -380,7 +387,8 @@ def _embeds(graph: TypeGraph, targets: dict, mapping: dict, kept_usages: Iterabl
     new_widths = {name: targets[name].size for name in deltas}
     identity = {name: name for name in deltas}
     embeds: list[RewriteSite] = []
-    for named in graph:
+    for number, named in enumerate(graph):
+        poll_cancelled(cancelled, number)
         if named.name in targets or named.name in mapping:
             continue
         found: list[RewriteSite] = []
@@ -388,6 +396,7 @@ def _embeds(graph: TypeGraph, targets: dict, mapping: dict, kept_usages: Iterabl
         embeds.extend(_as_embed(site) for site in found if site.by_value and site.size_delta)
     count = 0
     for usage in kept_usages:
+        poll_cancelled(cancelled, count)
         count += 1
         if count > MAX_USAGES:
             raise RewriteError(f"more than {MAX_USAGES} usages")
@@ -451,6 +460,8 @@ def _named_sites(
     definition = named.definition
     if named.is_aggregate and definition.kind in (KIND_STRUCT, KIND_UNION):
         fields = definition.fields
+        lookup: list = []
+        """The :class:`_FieldIndex` of ``fields``, built when a grown member first needs it."""
         for index, item in enumerate(fields):
             kind = SITE_BASE if item.base else SITE_MEMBER
             label = f"base @ {item.offset:#x}" if item.base else f"{item.name or '(unnamed)'} @ {item.offset:#x}"
@@ -459,7 +470,7 @@ def _named_sites(
                 mapping, old_widths, new_widths,
             )
             if site is not None:
-                sites.append(_member_problem(site, named, index))
+                sites.append(_member_problem(site, named, index, lookup))
         return
     site = _site(
         SITE_TYPEDEF, named.name, named.name, (named.name,), definition, "",
@@ -469,8 +480,65 @@ def _named_sites(
         sites.append(site)
 
 
-def _member_problem(site: RewriteSite, named: NamedType, index: int) -> RewriteSite:
-    """``site`` with a problem when the grown member would overlap another one or the end."""
+class _FieldIndex:
+    """The sized fields of one structure ordered by offset, to find the fields a grown member reaches.
+
+    ``ends[k]`` is the largest end of the first ``k`` fields in that order, and
+    ``table`` answers "smallest field index among positions ``lo..hi-1``" in
+    constant time (a sparse table over the order).
+    """
+
+    __slots__ = ("offsets", "ends", "table")
+
+    def __init__(self, fields: tuple) -> None:
+        sized = sorted((item.offset, index) for index, item in enumerate(fields) if item.type.width)
+        self.offsets = [offset for offset, _ in sized]
+        self.ends = [0]
+        for offset, index in sized:
+            self.ends.append(max(self.ends[-1], offset + fields[index].type.width))
+        order = [index for _, index in sized]
+        table = [order]
+        span = 1
+        while 2 * span <= len(order):
+            previous = table[-1]
+            table.append([min(previous[k], previous[k + span]) for k in range(len(order) - 2 * span + 1)])
+            span *= 2
+        self.table = table
+
+    def smallest(self, lo: int, hi: int) -> int:
+        """The smallest field index among the positions ``lo`` to ``hi - 1`` (``lo < hi``)."""
+        level = (hi - lo).bit_length() - 1
+        row = self.table[level]
+        return min(row[lo], row[hi - (1 << level)])
+
+
+def _first_overlap(fields: tuple, index: int, start: int, end: int, lookup: list) -> Optional[int]:
+    """The smallest index of a sized field other than ``index`` that overlaps ``[start, end)``, or None."""
+    if not lookup:
+        lookup.append(_FieldIndex(fields))
+    found: _FieldIndex = lookup[0]
+    position = bisect_left(found.offsets, start)
+    if found.ends[position] > start:
+        # A field that starts before the grown part reaches into it (the members overlap already):
+        # look at every field.
+        for other_index, other in enumerate(fields):
+            if other_index == index or not other.type.width:
+                continue
+            if other.offset < end and start < other.offset + other.type.width:
+                return other_index
+        return None
+    # Otherwise exactly the sized fields that start inside [start, end) overlap it (``index`` ends at start).
+    stop = bisect_left(found.offsets, end, position)
+    if stop == position:
+        return None
+    return found.smallest(position, stop)
+
+
+def _member_problem(site: RewriteSite, named: NamedType, index: int, lookup: Optional[list] = None) -> RewriteSite:
+    """``site`` with a problem when the grown member would overlap another one or the end.
+
+    ``lookup`` caches the owner's :class:`_FieldIndex` between the members of one structure.
+    """
     if not site.by_value or site.size_delta <= 0:
         return site
     fields = named.definition.fields
@@ -481,13 +549,12 @@ def _member_problem(site: RewriteSite, named: NamedType, index: int) -> RewriteS
     start = item.offset + width
     end = start + site.size_delta
     if named.definition.kind == KIND_STRUCT:
-        for other_index, other in enumerate(fields):
-            if other_index == index or not other.type.width:
-                continue
-            if other.offset < end and start < other.offset + other.type.width:
-                what = "the base structure" if other.base else f"{other.name or '(unnamed)'}"
-                problem = f"would grow into {what} at {other.offset:#x} of {named.name}"
-                return _with_problem(site, problem)
+        other_index = _first_overlap(fields, index, start, end, [] if lookup is None else lookup)
+        if other_index is not None:
+            other = fields[other_index]
+            what = "the base structure" if other.base else f"{other.name or '(unnamed)'}"
+            problem = f"would grow into {what} at {other.offset:#x} of {named.name}"
+            return _with_problem(site, problem)
     container = named.width or named.definition.width
     if container and end > container:
         return _with_problem(site, f"would grow past the end of {named.name} ({container:#x} bytes)")

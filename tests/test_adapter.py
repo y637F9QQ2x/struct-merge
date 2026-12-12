@@ -8,7 +8,7 @@ import binaryninja as bn
 from _builders import INT8, INT32, INT64, UINT32, VOID, add_struct, build_struct, new_view, ptr, sample_view
 from struct_merge import bn_adapter as adapter
 from struct_merge.core.errors import ModelError
-from struct_merge.core.history import MergeRecord
+from struct_merge.core.history import MergeRecord, dumps_history, loads_history
 from struct_merge.core.limits import MAX_EXPR_DEPTH
 from struct_merge.core.merge import MergePolicy, merge_structs
 from struct_merge.core.models import Member, StructDef
@@ -500,6 +500,121 @@ def test_history_round_trip():
             raise RuntimeError("database closed")
 
     assert adapter.load_history(Failing()) == ([], "the merge history cannot be read: database closed")
+
+
+def test_a_history_from_a_newer_version_is_not_replaced():
+    view = new_view()
+    newer = '{"records":[],"version":99}'
+    view.metadata_store[adapter.HISTORY_KEY] = newer
+    records, problem = adapter.load_history(view)
+    assert records is None and "newer version of Struct Merge" in problem and "left unchanged" in problem
+    assert view.metadata_store[adapter.HISTORY_KEY] == newer
+    view.metadata_store[adapter.HISTORY_KEY] = '{"records":[],"version":0}'  # unknown, not newer: replaced
+    records, problem = adapter.load_history(view)
+    assert records == [] and "unreadable and will be replaced" in problem
+
+
+def test_history_keys_follow_the_package_rule():
+    assert adapter.STATE_KEY == adapter.HISTORY_KEY == "struct_merge.state"
+    assert adapter.LEGACY_HISTORY_KEY == "struct_merge.history"
+
+
+def _old_record(size: int = 16, time: str = "2026-11-29T10:15:00+00:00") -> MergeRecord:
+    return MergeRecord("Node", ["struct_2"], "prefer_named", size, 2, 0, 3, ["struct_2"], time)
+
+
+def test_a_history_of_an_earlier_version_is_read_and_moved():
+    view = new_view()
+    earlier = [_old_record(16), _old_record(24)]
+    stored = dumps_history(earlier)
+    view.metadata_store[adapter.LEGACY_HISTORY_KEY] = stored
+    assert adapter.load_history(view) == (earlier, None)
+    assert view.metadata_store[adapter.LEGACY_HISTORY_KEY] == stored  # reading changes nothing
+    new = _old_record(32, "2026-12-01T08:00:00+00:00")
+    adapter.save_history(view, adapter.load_history(view)[0] + [new])
+    assert adapter.LEGACY_HISTORY_KEY not in view.metadata_store
+    assert loads_history(view.metadata_store[adapter.STATE_KEY]) == earlier + [new]
+    assert adapter.load_history(view) == (earlier + [new], None)
+
+
+def test_a_version_1_history_of_an_earlier_version_is_moved():
+    view = new_view()
+    view.metadata_store[adapter.LEGACY_HISTORY_KEY] = (
+        '{"records":[{"conflicts":1,"members":2,"policy":"prefer_named","removed":["struct_2"],'
+        '"sites":3,"size":16,"sources":["struct_2"],"target":"Node"}],"version":1}'
+    )
+    records, problem = adapter.load_history(view)
+    assert problem is None and [(r.target, r.conflicts, r.time) for r in records] == [("Node", 1, "")]
+    adapter.save_history(view, records)
+    assert loads_history(view.metadata_store[adapter.STATE_KEY]) == records
+    assert adapter.LEGACY_HISTORY_KEY not in view.metadata_store
+
+
+def test_both_histories_are_combined_without_duplicates():
+    view = new_view()
+    first, second, third = _old_record(16), _old_record(24), _old_record(40)
+    view.metadata_store[adapter.STATE_KEY] = dumps_history([first, second])
+    # An earlier version kept recording under its own key (or the old copy could not be removed).
+    view.metadata_store[adapter.LEGACY_HISTORY_KEY] = dumps_history([second, third])
+    assert adapter.load_history(view) == ([first, second, third], None)
+    adapter.save_history(view, adapter.load_history(view)[0])
+    assert loads_history(view.metadata_store[adapter.STATE_KEY]) == [first, second, third]
+    assert adapter.LEGACY_HISTORY_KEY not in view.metadata_store
+
+
+def test_a_damaged_history_of_an_earlier_version_is_replaced():
+    view = new_view()
+    view.metadata_store[adapter.LEGACY_HISTORY_KEY] = "{broken"
+    records, problem = adapter.load_history(view)
+    assert records == [] and "unreadable and will be replaced" in problem
+    current = [_old_record(16)]
+    view.metadata_store[adapter.STATE_KEY] = dumps_history(current)
+    records, problem = adapter.load_history(view)
+    assert records == current and "unreadable and will be replaced" in problem
+    adapter.save_history(view, records)
+    assert adapter.LEGACY_HISTORY_KEY not in view.metadata_store
+    assert adapter.load_history(view) == (current, None)
+
+
+def test_a_newer_history_under_either_key_leaves_both_unchanged():
+    newer = '{"records":[],"version":99}'
+    old = dumps_history([_old_record()])
+    for current_key, other_key in ((adapter.STATE_KEY, adapter.LEGACY_HISTORY_KEY),
+                                   (adapter.LEGACY_HISTORY_KEY, adapter.STATE_KEY)):
+        view = new_view()
+        view.metadata_store[current_key] = newer
+        view.metadata_store[other_key] = old
+        records, problem = adapter.load_history(view)
+        assert records is None and "newer version of Struct Merge" in problem
+        assert view.metadata_store == {current_key: newer, other_key: old}
+
+
+def test_a_failure_to_remove_the_old_history_is_only_logged(monkeypatch):
+    view = new_view()
+    view.metadata_store[adapter.LEGACY_HISTORY_KEY] = dumps_history([_old_record()])
+
+    def refuse(key):
+        raise RuntimeError("read-only database")
+
+    monkeypatch.setattr(view, "remove_metadata", refuse)
+    records = adapter.load_history(view)[0] + [_old_record(48)]
+    adapter.save_history(view, records)
+    assert loads_history(view.metadata_store[adapter.STATE_KEY]) == records
+    assert bn.logged("warn", "could not be removed: read-only database")
+    assert adapter.load_history(view) == (records, None)  # the old copy is not listed twice
+
+
+def test_an_unreadable_old_history_key_is_left_alone():
+    class Failing:
+        def query_metadata(self, key):
+            if key == adapter.LEGACY_HISTORY_KEY:
+                raise RuntimeError("database closed")
+            raise KeyError(key)
+
+    records, problem = adapter.load_history(Failing())
+    assert records is None  # nothing may be written: the old history could not be merged
+    assert problem == ("the merge history of an earlier version cannot be read (database closed); "
+                       "it is left unchanged and this merge is not recorded")
 
 
 def test_record_for():

@@ -9,6 +9,7 @@ import binaryninja as bn
 from _builders import INT8, INT32, INT64, UINT32, VOID, add_struct, build_struct, new_view, ptr, sample_view
 from struct_merge import bn_adapter as adapter
 from struct_merge.core.canon import TypeCanon
+from struct_merge.core.compare import referenced_duplicates
 from struct_merge.core.merge import MergePolicy, merge_structs
 from struct_merge.core.models import BaseRef
 from struct_merge.core.rewriter import SITE_CALL, SITE_DATA_VAR, SITE_VARIABLE, build_rewrite_plan
@@ -105,6 +106,52 @@ def test_base_references_of_other_classes_are_retargeted():
     (child_base,) = view.get_type_by_name("Child").base_structures
     assert child_base.type.name == "Base" and child_base.type.type_id == view.get_type_id("Base")
     assert result.retyped == {"base": 1} and result.removed == ["struct_5"]
+
+
+def based_view():
+    """``A : Base1`` and ``B : Base2`` both point at ``Base2``; ``Base1`` and ``Base2`` are duplicates."""
+    view = new_view()
+    base1 = add_struct(view, "Base1", [(INT64, "vtable", 0)], width=8)
+    base2 = add_struct(view, "Base2", [(INT64, "vtable", 0)], width=8)
+    for name, base in (("A", base1), ("B", base2)):
+        builder = bn.StructureBuilder.create([bn.StructureMember(ptr(base2), "peer", 8)], width=16)
+        builder.base_structures = [bn.BaseStructure(base, 0, 8)]
+        view.add_type(name, builder.immutable_copy())
+    return view
+
+
+def test_bases_of_the_kept_structure_follow_a_cascaded_merge():
+    view = based_view()
+    names = ["A", "B"]
+    snapshot = adapter.snapshot_types(view)
+    cascade = referenced_duplicates(snapshot.structs, names)
+    assert cascade == [("Base2", ["Base2", "Base1"])]  # the member reference comes before the base
+    snapshot, merged, _, scan, plan, units = plan_for(view, names, extra=cascade)
+    assert merged.bases == (BaseRef("Base2", 0, 8),)  # what the preview shows
+    result = adapter.apply_merge(view, snapshot, names, merged, plan, scan, extra=units)
+    (base,) = view.get_type_by_name("A").base_structures
+    assert base.type.name == "Base2" and base.type.type_id == view.get_type_id("Base2")
+    assert view.get_type_by_name("Base1") is None and view.get_type_by_name("B") is None
+    assert result.kept == [] and sorted(result.removed) == ["B", "Base1"]
+
+
+def test_bases_follow_a_kept_auto_type_to_its_new_id():
+    view = new_view()
+    view.new_id_for_user_override = True
+    node = add_struct(view, "Node", [(INT64, "vtable", 0), (INT32, "count", 8)], width=16, user=False)
+    add_struct(view, "struct_2", [(INT64, "field_0", 0), (INT32, "field_8", 8)], width=16)
+    builder = bn.StructureBuilder.create([bn.StructureMember(INT32, "extra", 16)], width=20)
+    builder.base_structures = [bn.BaseStructure(node, 0, 16)]
+    view.add_type("Derived", builder.immutable_copy())
+    names = ["Node", "struct_2"]
+    snapshot, merged, _, scan, plan, _ = plan_for(view, names)
+    old_id = view.get_type_id("Node")
+    result = adapter.apply_merge(view, snapshot, names, merged, plan, scan)
+    new_id = view.get_type_id("Node")
+    assert new_id != old_id
+    (base,) = view.get_type_by_name("Derived").base_structures
+    assert base.type.type_id == new_id and base.type.name == "Node" and (base.offset, base.width) == (0, 16)
+    assert result.followed >= 1 and result.removed == ["struct_2"]
 
 
 # ---------------------------------------------------------- call sites, room

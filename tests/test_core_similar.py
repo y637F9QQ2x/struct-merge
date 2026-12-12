@@ -20,7 +20,7 @@ from struct_merge.core.compare import (
     similarity_score,
 )
 from struct_merge.core.errors import MergeError
-from struct_merge.core.limits import MAX_MERGE_INPUTS
+from struct_merge.core.limits import MAX_MERGE_INPUTS, MAX_SIMILAR_PAIR_CHECKS, MAX_SIMILAR_WORK
 from struct_merge.core.models import CONFLICT_LAYOUT, BaseRef, Member, StructDef
 from struct_merge.core.typeexpr import TypeExpr
 from struct_merge.core.typegraph import NamedType, TypeGraph
@@ -321,7 +321,33 @@ def test_fuzz_scan_invariants():
     assert similar_groups > 0
 
 
-def test_scan_is_fast_enough_for_large_views():
+class _Counter:
+    """Counts :func:`compare._relate` calls (and the member places they compare) and the pairs scored by
+    the bucket search (profiles that are not single fixed ones)."""
+
+    def __init__(self, monkeypatch) -> None:
+        self.relate = 0
+        self.places = 0
+        self.scored = 0
+        relate = compare_module._relate
+        score = compare_module._score
+
+        def counting_relate(left, right):
+            self.relate += 1
+            self.places += min(len(left.places), len(right.places))
+            return relate(left, right)
+
+        def counting_score(left, right):
+            if left.singles[0] is not left:  # a unit of the search, not a single structure of _joinable
+                self.scored += 1
+            return score(left, right)
+
+        monkeypatch.setattr(compare_module, "_relate", counting_relate)
+        monkeypatch.setattr(compare_module, "_score", counting_score)
+
+
+def test_scan_is_fast_enough_for_large_views(monkeypatch):
+    import os
     import random
     import time
 
@@ -329,7 +355,64 @@ def test_scan_is_fast_enough_for_large_views():
 
     rng = random.Random(7)
     structs = [random_struct(rng, f"struct_{i}", count=rng.randrange(2, 9)) for i in range(3000)]
+    counter = _Counter(monkeypatch)
     start = time.perf_counter()
     scan = scan_duplicates(structs)
-    assert time.perf_counter() - start < 30
+    elapsed = time.perf_counter() - start
     assert scan.scanned == 3000
+    # Machine-independent guards against an algorithmic regression: the work is bounded by the limits.
+    assert counter.relate <= 3 * MAX_SIMILAR_PAIR_CHECKS
+    assert counter.places <= MAX_SIMILAR_WORK
+    assert counter.scored == MAX_SIMILAR_PAIR_CHECKS and scan.truncated  # this view needs more pairs than that
+    if os.environ.get("STRUCT_MERGE_PERF") == "1":  # wall-clock benchmark: opt-in
+        assert elapsed < 30
+
+
+def _wide_family(count: int, places: int) -> list:
+    """``count`` structures with ``places`` int32_t members in common and one member of their own each."""
+    shared = [Member(4 * i, f"field_{4 * i:x}", "int32_t", 4) for i in range(places)]
+    result = []
+    for index in range(count):
+        offset = 4 * places + 4 * index
+        result.append(StructDef(f"struct_{index}", offset + 4, shared + [Member(offset, f"field_{offset:x}", "int32_t", 4)]))
+    return result
+
+
+def test_structures_sharing_many_places_stop_at_the_work_limit(monkeypatch):
+    counter = _Counter(monkeypatch)
+    scan = scan_duplicates(_wide_family(632, 300))
+    assert scan.truncated and scan.scanned == 632
+    # The pair limit alone would allow 200,000 pairs of 300 places each; the work limit stops far earlier.
+    assert counter.relate <= MAX_SIMILAR_WORK and counter.places <= MAX_SIMILAR_WORK
+    assert counter.scored < MAX_SIMILAR_PAIR_CHECKS
+
+
+def test_the_work_limit_does_not_change_small_results(monkeypatch):
+    family = _wide_family(10, 50)
+    scan = scan_duplicates(family)
+    (group,) = scan.groups
+    assert group.kind == GROUP_SIMILAR and group.names == [f"struct_{i}" for i in range(10)]
+    assert group.score == pytest.approx(50 / 51) and not scan.truncated
+    assert len(group.shared) == 50 and all(count == 10 for _, count in group.shared)
+    monkeypatch.setattr(compare_module, "MAX_SIMILAR_WORK", 10**12)
+    unlimited = scan_duplicates(family)
+    assert unlimited.groups == scan.groups and unlimited.truncated == scan.truncated
+
+
+def test_a_small_work_limit_stops_joining(monkeypatch):
+    structs = [s(f"struct_{i}", 16 + 8 * i, m(0, "x", "int32_t", 4), m(8, "y", "int64_t", 8)) for i in range(6)]
+    assert not scan_duplicates(structs).truncated
+    monkeypatch.setattr(compare_module, "MAX_SIMILAR_WORK", 3)
+    scan = scan_duplicates(structs)
+    assert scan.truncated
+    assert all(len(group.names) <= MAX_MERGE_INPUTS for group in scan.groups)
+
+
+def test_the_similarity_search_can_be_cancelled(monkeypatch):
+    from struct_merge.core.errors import Cancelled
+
+    counter = _Counter(monkeypatch)
+    with pytest.raises(Cancelled):
+        scan_duplicates(_wide_family(100, 20), cancelled=lambda: counter.relate > 0)
+    assert 0 < counter.relate <= 256  # stopped at the first poll after the first comparison
+    assert scan_duplicates(_wide_family(5, 4), cancelled=lambda: False).groups

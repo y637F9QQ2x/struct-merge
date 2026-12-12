@@ -14,7 +14,7 @@ from types import MappingProxyType
 from typing import Any, Iterable
 
 from .checks import check_int, check_text
-from .errors import ModelError, ParseError
+from .errors import ModelError, NewerHistoryError, ParseError
 from .limits import (
     MAX_HISTORY_NAMES,
     MAX_HISTORY_RECORDS,
@@ -27,7 +27,7 @@ from .limits import (
     MAX_STRUCT_SIZE,
 )
 
-__all__ = ["HISTORY_VERSION", "MergeRecord", "append_record", "dumps_history", "loads_history"]
+__all__ = ["HISTORY_VERSION", "MergeRecord", "append_record", "combine_records", "dumps_history", "loads_history"]
 
 HISTORY_VERSION = 3
 """Version written by :func:`dumps_history`. Version 1 (without timestamps) and version 2
@@ -171,7 +171,12 @@ def _unique_object(pairs: list) -> dict:
 
 
 def loads_history(text: Any) -> list:
-    """Parse stored history text; raises :class:`ParseError` for anything malformed."""
+    """Parse stored history text; raises :class:`ParseError` for anything malformed.
+
+    A history whose version is newer than :data:`HISTORY_VERSION` raises
+    :class:`.errors.NewerHistoryError` (a :class:`ParseError`): it is valid, but
+    this version cannot read it and must not replace it.
+    """
     if isinstance(text, (bytes, bytearray)):
         if len(text) > MAX_HISTORY_TEXT:
             raise ParseError("the stored merge history is too large")
@@ -196,6 +201,11 @@ def loads_history(text: Any) -> list:
     version = data["version"]
     if isinstance(version, bool) or not isinstance(version, int):
         raise ParseError("the history version must be an integer")
+    if version > HISTORY_VERSION:
+        raise NewerHistoryError(
+            f"unsupported history version {version}: the merge history was written by a newer version of "
+            "Struct Merge"
+        )
     if version not in _RECORD_KEYS_BY_VERSION:
         raise ParseError(f"unsupported history version {version}")
     records = data["records"]
@@ -206,10 +216,52 @@ def loads_history(text: Any) -> list:
     return [MergeRecord.from_dict(item, version) for item in records]
 
 
+def _record_text(record: MergeRecord) -> str:
+    """``record`` as :func:`dumps_history` writes it (``sort_keys`` sorts nested keys too)."""
+    return json.dumps(record.to_dict(), sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def _record_size(record: MergeRecord) -> int:
+    """Characters ``record`` takes in the text :func:`dumps_history` writes."""
+    return len(_record_text(record))
+
+
+def combine_records(current: Iterable[MergeRecord], earlier: Iterable[MergeRecord]) -> list:
+    """``current`` followed by the records of ``earlier`` that it does not hold yet.
+
+    Used when a history is found both under the current metadata key and under
+    the key of earlier versions (an earlier version kept recording after an
+    upgrade, or the earlier copy could not be removed): nothing recorded under
+    either key is lost, and a record already in ``current`` is not added again.
+    Only the newest :data:`.limits.MAX_HISTORY_RECORDS` records are returned.
+    """
+    result = list(current)
+    added = list(earlier)
+    for record in result + added:
+        if not isinstance(record, MergeRecord):
+            raise ModelError(f"history entries must be MergeRecord, not {type(record).__name__}")
+    known = {_record_text(record) for record in result}
+    result.extend(record for record in added if _record_text(record) not in known)
+    return result[-MAX_HISTORY_RECORDS:]
+
+
 def append_record(records: Iterable[MergeRecord], record: MergeRecord, limit: int = MAX_HISTORY_RECORDS) -> list:
-    """``records`` plus ``record``, keeping only the newest ``limit`` records."""
+    """``records`` plus ``record``, keeping only the newest ``limit`` records.
+
+    The oldest records are also dropped while the stored text would exceed
+    :data:`.limits.MAX_HISTORY_TEXT`, so a long history never stops recording;
+    the newest record is always kept (a record too large on its own is refused
+    by :func:`dumps_history`).
+    """
     if not isinstance(record, MergeRecord):
         raise ModelError("append_record needs a MergeRecord")
     check_int(limit, "history limit", 1, MAX_HISTORY_RECORDS)
-    result = list(records) + [record]
-    return result[-limit:]
+    result = (list(records) + [record])[-limit:]
+    sizes = [_record_size(item) for item in result]
+    overhead = len(json.dumps({"version": HISTORY_VERSION, "records": []}, sort_keys=True, separators=(",", ":")))
+    total = overhead + sum(sizes) + max(len(sizes) - 1, 0)  # one comma between two records
+    dropped = 0
+    while total > MAX_HISTORY_TEXT and len(sizes) - dropped > 1:
+        total -= sizes[dropped] + 1
+        dropped += 1
+    return result[dropped:]

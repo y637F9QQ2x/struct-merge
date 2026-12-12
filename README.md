@@ -27,9 +27,9 @@ others at the kept structure before removing them.
 
 ## Usage
 
-All commands are under `Struct Merge` in the Plugins menu.
+All commands are in the **Plugins > Struct Merge** menu.
 
-- **Find Duplicate Structures** lists the merge candidates as numbered groups:
+- **Plugins > Struct Merge > Find Duplicate Structures** lists the merge candidates as numbered groups:
   *identical* (same layout, member names and types; references to other structures
   count as equal when those are identical too), *same layout* (same size, member
   offsets, sizes and bit fields) and *similar* (see below). Every structure appears
@@ -38,29 +38,30 @@ All commands are under `Struct Merge` in the Plugins menu.
   the members its structures share; a same-layout group of differently named types
   (`Point` and `Range`) says so, because the same layout alone does not make two
   types one.
-- **Compare Structures...** compares two structures member by member and reports
+- **Plugins > Struct Merge > Compare Structures...** compares two structures member by member and reports
   matching members, differences and the members found in only one of them. Types are
   compared as types: `DWORD` and `uint32_t` match when `DWORD` is a typedef of it. An
   inline structure and the same members written out (`struct { int x; int y; } pos`
   and `int x; int y;`) are compared member by member, as a merge treats them, and
   listed as written differently rather than as layout differences.
-- **Merge Structures...** asks for the structure to keep, then for the structures to
+- **Plugins > Struct Merge > Merge Structures...** asks for the structure to keep, then for the structures to
   merge into it, one at a time or several at once by name pattern (`struct_*`).
   Structures of the same size are listed first, and unions are only offered together
   with unions. Closing the list after choosing at least one structure means "done".
-- **Merge Duplicate Group...** asks which group to merge (numbered as in Find
+- **Plugins > Struct Merge > Merge Duplicate Group...** asks which group to merge (numbered as in Find
   Duplicate Structures), lets you leave structures out of it, and asks which one to
   keep. Structures can be left out one at a time or several at once: keep only the
   names that match a pattern, or leave out those that match (`struct_1*`); "start
   over" brings the whole group back. A group of more than 64 structures can be
   narrowed down this way; otherwise its first 64 are merged.
-- **Preview Merge...** asks like Merge Structures but only shows the preview.
-  **Apply Previewed Merge** then applies the previewed merge without asking again,
+- **Plugins > Struct Merge > Preview Merge...** asks like Merge Structures but only shows the preview.
+  **Plugins > Struct Merge > Apply Previewed Merge** then applies the previewed merge without asking again,
   provided the structures have not changed in the meantime.
-- **Merge Into Structure at Cursor...** and **Compare Structure at Cursor With...**
-  start from the structure of the data variable or expression under the cursor
-  (right-click menu, Plugins).
-- **Show Merge History** lists the merges done in the database.
+- **Plugins > Struct Merge > Merge Into Structure at Cursor...** and
+  **Plugins > Struct Merge > Compare Structure at Cursor With...** (right-click the data
+  variable or expression, then Plugins > Struct Merge) start from the structure of the
+  data variable or expression under the cursor.
+- **Plugins > Struct Merge > Show Merge History** lists the merges done in the database.
 
 A merge runs as a cancellable background task:
 
@@ -223,24 +224,31 @@ asks to be run again.
 
 ## Settings
 
-| Setting | Default | Meaning |
-|---|---|---|
-| `struct_merge.defaultPolicy` | `prefer_named` | The policy listed first when members disagree. |
-| `struct_merge.removeMergedTypes` | on | Remove the merged structures after a merge (when nothing still uses them). |
-| `struct_merge.rewriteVariables` | on | Also retype local variables. When off, the merged structures are kept. |
-| `struct_merge.confirmChanges` | on | Show the preview and ask before changing anything. When off, the result report is shown after the merge. |
-| `struct_merge.findSimilar` | on | Also look for similar structures. |
-| `struct_merge.similarityThreshold` | 50 | Minimum similarity score, in percent (1 to 100); see Similar structures. |
+| Setting | Title | Default | Meaning |
+|---|---|---|---|
+| `struct_merge.defaultPolicy` | Default Merge Policy | `prefer_named` | The policy listed first when members disagree. |
+| `struct_merge.removeMergedTypes` | Remove Merged Structures | on | Remove the merged structures after a merge (when nothing still uses them). |
+| `struct_merge.rewriteVariables` | Retype Local Variables | on | Also retype local variables. When off, the merged structures are kept. |
+| `struct_merge.confirmChanges` | Confirm Before Merging | on | Show the preview and ask before changing anything. When off, the result report is shown after the merge. |
+| `struct_merge.findSimilar` | Find Similar Structures | on | Also look for similar structures. |
+| `struct_merge.similarityThreshold` | Similarity Threshold | 50 | Minimum similarity score, in percent (1 to 100); see Similar structures. |
 
 ## Merge history
 
 Each merge adds an entry (time, kept structure, merged structures, policy, size,
 member, conflict, reconciled-difference and retyped-place counts, removed types) to
-the database metadata under `struct_merge.history`. Entries written by earlier
+the database metadata under `struct_merge.state`. Entries written by earlier
 versions have no reconciled count and counted every difference as a conflict. The
-newest 1000 entries are kept. The history is a log:
-undoing a merge does not remove its entry. A damaged history is reported and
-replaced by the next merge.
+newest 1000 entries are kept (fewer when they would take more than 4 MiB). The
+history is a log: undoing a merge does not remove its entry. A damaged history is
+reported and replaced by the next merge; a history written by a newer version of
+Struct Merge is left unchanged, and merges are not recorded in it.
+
+Earlier versions stored the history under `struct_merge.history`. It is still read
+and shown, and the next merge moves its entries to `struct_merge.state` and removes
+the old key, so no entry is lost on an upgrade. Entries an earlier version adds
+under the old key later on (for example on a teammate's computer) are combined with
+the history in the same way.
 
 ## Limitations
 
@@ -253,13 +261,49 @@ replaced by the next merge.
 - Places that grow because they embed a changed structure are reported, but their
   layouts are not adjusted.
 - One merge combines at most 64 structures with at most 65,536 members together, and
-  at most 64 groups of referenced duplicates; structures with more than 16,384
-  members, bit fields with an unexpected layout, or types nested more than 64 levels
-  deep are not merged.
-- The similarity search compares at most 200,000 pairs of structures; the report says
-  so when it stopped early.
+  at most 63 further groups of referenced duplicates; structures with more than 16,384
+  members, bit fields with an unexpected layout, inline (anonymous) structures or
+  unions nested more than 16 levels, or types nested more than 64 levels deep are not
+  merged.
+- The similarity search compares at most 200,000 pairs of structures and about
+  4,000,000 member places (structures that share many members cost more); the report
+  says so when it stopped early.
 - Choice dialogs can only display Latin-1 text; other characters in names are shown
   as `?` (the names themselves are not changed).
+
+## Prior art
+
+Merging duplicate types and pointing their uses at one of them is an established
+idea, and Struct Merge owes it to the work below, with sincere thanks to its authors.
+It is a modest, independent helper that covers only part of that idea: structures
+inside one Binary Ninja database.
+
+- [Vector35/binaryninja-api#2594](https://github.com/Vector35/binaryninja-api/issues/2594)
+  ("merge existing structs"), opened by psifertex of Vector 35, describes this
+  feature for Binary Ninja itself; its discussion (replacing every use of one
+  structure with another, merging member types and names, interactive conflict
+  resolution) is what this extension tries to follow. Vector 35 noted there that
+  Binary Ninja's collaboration feature already contains type-merging code.
+- [Ghidra](https://github.com/NationalSecurityAgency/ghidra) by the National
+  Security Agency (Apache License 2.0) offers **Replace...** in its Data Type
+  Manager, which replaces every occurrence of one data type with another and then
+  deletes the original; the retyping step here follows the same idea.
+- [HexRaysPyTools](https://github.com/igogo-x86/HexRaysPyTools) by igogo-x86 (the
+  repository states no license), an IDA Pro plugin that assists in creating
+  structures, recognizes existing structures by their shape and, with its Resolve
+  Conflicts button, prefers more meaningful field types over placeholders
+  (`SOCKET` over `_DWORD`), much as the type ranking here does.
+- The generated names that Struct Merge recognizes, such as `field_8`, IDA's
+  `gap10`, `anonymous_0`, `_bf_4` and `_DWORD`, and Ghidra's `field3_0x10` and
+  `undefined4`, are naming conventions of Binary Ninja (Vector 35), IDA Pro
+  (Hex-Rays SA, proprietary license) and Ghidra; they are matched only so that types
+  those tools created can be merged.
+
+Ghidra and HexRaysPyTools are mature tools of much broader scope, and the credit
+for these ideas belongs to their authors. No code from these projects is used; this
+implementation follows the public Binary Ninja Python API documentation. Struct
+Merge is not affiliated with or endorsed by Vector 35, the National Security Agency,
+Hex-Rays SA or the author of HexRaysPyTools.
 
 ## Development
 
@@ -282,6 +326,15 @@ python -m coverage run -m pytest tests/
 python -m coverage report
 ```
 
+Optional environment variables for the tests:
+
+| Variable | Effect |
+|---|---|
+| `BN_API_PATH` | The `python` directory of a Binary Ninja installation for `tests/test_api_conformance.py` (otherwise the usual install locations are tried, and the test is skipped when none is found). |
+| `STRUCT_MERGE_PERF` | Set to `1` to also check wall-clock time limits (machine dependent; the default runs check the amount of work instead). |
+
 ## License
 
-MIT License. Copyright (c) 2026 Kazuma Matsumoto. See [LICENSE](LICENSE).
+Struct Merge bundles no third-party code or data.
+
+MIT, see [LICENSE](LICENSE).

@@ -13,6 +13,7 @@ import re
 from typing import Optional
 
 from .canon import normalize_type_text
+from .limits import MAX_EXPR_DEPTH
 from .models import Member
 from .typeexpr import KIND_ARRAY, KIND_FUNCTION, KIND_LEAF, KIND_NAMED, KIND_POINTER, KIND_STRUCT, KIND_UNION, TypeExpr
 
@@ -59,27 +60,57 @@ _INTEGER = re.compile(r"u?int(?:8|16|32|64|128)_t|char|signed char|unsigned char
 _TAGGED = re.compile(r"\b(?:struct|union|class|enum)\s+[^\s*\[\]]")
 
 
-def _leaf_rank(text: str) -> int:
+def _tagged_rank(text: str) -> Optional[int]:
+    """The rank of a ``struct``/``union``/``class``/``enum`` text (not a function type), else None."""
     if _TAGGED.search(text) and "(" not in text:
         stripped = text.rstrip()
         return RANK_POINTER_TO_NAMED if stripped.endswith("*") or stripped.endswith("]") else RANK_AGGREGATE
-    canonical = normalize_type_text(text)
-    if not canonical or canonical == "?":
-        return RANK_UNKNOWN
-    if _PLACEHOLDER.fullmatch(canonical):
-        return RANK_PLACEHOLDER
-    if _FLOATING.fullmatch(canonical):
-        return RANK_FLOAT
-    if _INTEGER.fullmatch(canonical):
-        return RANK_INTEGER
-    if "(" in canonical:
-        return RANK_FUNCTION
-    if canonical.endswith("*"):
-        inner = _leaf_rank(canonical[:-1])
-        return RANK_PLACEHOLDER if inner <= RANK_PLACEHOLDER else max(RANK_FLOAT, min(inner, RANK_TYPEDEF))
-    if canonical.endswith("]"):
-        return _leaf_rank(canonical[: canonical.rindex("[")])
-    return RANK_TYPEDEF  # some other named type printed as text
+    return None
+
+
+def _leaf_rank(text: str) -> int:
+    # Iterative and bounded: a type text can end in thousands of '*' or '[n]'. Peeling one
+    # suffix per step gives the rank of the innermost type; a pointer level maps it through
+    # one rule that is idempotent and array levels keep it, so one fold at the end equals
+    # the nested folds. Up to MAX_EXPR_DEPTH levels the result is exact; deeper texts are
+    # ranked as some named type.
+    tagged = _tagged_rank(text)
+    if tagged is not None:
+        return tagged
+    pointer = False
+    rank = RANK_TYPEDEF
+    for _ in range(MAX_EXPR_DEPTH + 1):
+        canonical = normalize_type_text(text)
+        if not canonical or canonical == "?":
+            rank = RANK_UNKNOWN
+            break
+        if _PLACEHOLDER.fullmatch(canonical):
+            rank = RANK_PLACEHOLDER
+            break
+        if _FLOATING.fullmatch(canonical):
+            rank = RANK_FLOAT
+            break
+        if _INTEGER.fullmatch(canonical):
+            rank = RANK_INTEGER
+            break
+        if "(" in canonical:
+            rank = RANK_FUNCTION
+            break
+        if canonical.endswith("*"):
+            pointer = True
+            text = canonical[:-1]
+        elif canonical.endswith("]") and "[" in canonical:
+            text = canonical[: canonical.rindex("[")]
+        else:
+            rank = RANK_TYPEDEF  # some other named type printed as text
+            break
+        tagged = _tagged_rank(text)
+        if tagged is not None:
+            rank = tagged
+            break
+    if pointer:
+        return RANK_PLACEHOLDER if rank <= RANK_PLACEHOLDER else max(RANK_FLOAT, min(rank, RANK_TYPEDEF))
+    return rank
 
 
 def _expr_rank(expr: TypeExpr) -> int:

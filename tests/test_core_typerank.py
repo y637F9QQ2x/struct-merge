@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import random
+
 import pytest
 
 from _builders import m
+from struct_merge.core import typerank
+from struct_merge.core.canon import normalize_type_text
+from struct_merge.core.limits import MAX_EXPR_DEPTH, MAX_TYPE_TEXT_LENGTH
 from struct_merge.core.models import Member, StructDef
 from struct_merge.core.typeexpr import TypeExpr
 from struct_merge.core.typerank import (
@@ -94,3 +99,61 @@ def test_the_ladder_is_ordered():
     ranks = [RANK_UNKNOWN, RANK_PLACEHOLDER, RANK_INTEGER, RANK_FLOAT, RANK_FUNCTION, RANK_TYPEDEF,
              RANK_POINTER_TO_NAMED, RANK_AGGREGATE]
     assert ranks == sorted(ranks) and len(set(ranks)) == len(ranks)
+
+
+# ------------------------------------------------- long pointer/array chains
+
+
+def _old_leaf_rank(text: str) -> int:
+    """The former recursive implementation (one call per trailing '*' or '[n]'), kept as an oracle."""
+    if typerank._TAGGED.search(text) and "(" not in text:
+        stripped = text.rstrip()
+        return RANK_POINTER_TO_NAMED if stripped.endswith("*") or stripped.endswith("]") else RANK_AGGREGATE
+    canonical = normalize_type_text(text)
+    if not canonical or canonical == "?":
+        return RANK_UNKNOWN
+    if typerank._PLACEHOLDER.fullmatch(canonical):
+        return RANK_PLACEHOLDER
+    if typerank._FLOATING.fullmatch(canonical):
+        return RANK_FLOAT
+    if typerank._INTEGER.fullmatch(canonical):
+        return RANK_INTEGER
+    if "(" in canonical:
+        return RANK_FUNCTION
+    if canonical.endswith("*"):
+        inner = _old_leaf_rank(canonical[:-1])
+        return RANK_PLACEHOLDER if inner <= RANK_PLACEHOLDER else max(RANK_FLOAT, min(inner, RANK_TYPEDEF))
+    if canonical.endswith("]"):
+        return _old_leaf_rank(canonical[: canonical.rindex("[")])
+    return RANK_TYPEDEF
+
+
+_BASES = ["void", "uint8_t", "unsigned int", "char", "HANDLE", "struct Foo", "union U", "?", "", "float",
+          "int32_t", "undefined4", "_DWORD", "uint8_t[4]", "void (*)(int32_t)", "int32_t(int32_t)", "const char",
+          "enum Color", "unsigned char[0x10]"]
+
+
+def test_iterative_leaf_rank_equals_the_recursive_one():
+    rng = random.Random(42)
+    for _ in range(3000):
+        text = rng.choice(_BASES)
+        for _ in range(rng.randrange(0, MAX_EXPR_DEPTH + 1)):
+            text += rng.choice(["*", "[{}]".format(rng.randrange(0, 20)), " *", " const*", "[0x4]"])
+        assert typerank._leaf_rank(text) == _old_leaf_rank(text), text
+    for base in _BASES:
+        for suffix, levels in (("*", 1), ("[1]", 1), ("*[2]", 2), ("[3]*", 2)):
+            # Exact for up to MAX_EXPR_DEPTH suffix levels.
+            for depth in (0, 1, 2, 15, MAX_EXPR_DEPTH // levels - 1, MAX_EXPR_DEPTH // levels):
+                text = base + suffix * depth
+                assert typerank._leaf_rank(text) == _old_leaf_rank(text), text
+
+
+def test_long_suffix_chains_do_not_recurse():
+    assert typerank._leaf_rank("T" + "*" * 5000) == RANK_TYPEDEF
+    assert typerank._leaf_rank("T" + "[1]" * 3000) == RANK_TYPEDEF
+    assert typerank._leaf_rank("void" + "*" * 10) == RANK_PLACEHOLDER
+    assert typerank._leaf_rank("uint8_t[4]*") == RANK_PLACEHOLDER
+    assert typerank._leaf_rank("x]") == RANK_TYPEDEF  # a ']' without '[' is some name, not an error
+    longest = "T" + "*" * (MAX_TYPE_TEXT_LENGTH - 1)
+    assert type_specificity(m(0, "x", longest, 8)) == RANK_TYPEDEF
+    assert type_specificity(Member(0, "x", "?", 8, type_expr=TypeExpr.leaf("T" + "[1]" * 5000, 8))) == RANK_TYPEDEF

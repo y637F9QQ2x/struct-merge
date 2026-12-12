@@ -19,8 +19,8 @@ from typing import Any, Callable, Iterable, Iterator, Optional
 
 import binaryninja
 
-from .core.errors import ModelError, ParseError, StructMergeError
-from .core.history import MergeRecord, dumps_history, loads_history
+from .core.errors import ModelError, NewerHistoryError, ParseError, StructMergeError
+from .core.history import MergeRecord, combine_records, dumps_history, loads_history
 from .core.limits import (
     MAX_ARRAY_COUNT,
     MAX_EXPR_DEPTH,
@@ -54,6 +54,8 @@ __all__ = [
     "ApplyResult",
     "Cancelled",
     "HISTORY_KEY",
+    "LEGACY_HISTORY_KEY",
+    "STATE_KEY",
     "Snapshot",
     "StructInfo",
     "UsageScan",
@@ -72,7 +74,12 @@ __all__ = [
 ]
 
 LOGGER = "Struct Merge"
-HISTORY_KEY = "struct_merge.history"
+STATE_KEY = "struct_merge.state"
+"""Metadata key of the per-view state: the merge history (versioned JSON, see :mod:`.core.history`)."""
+HISTORY_KEY = STATE_KEY
+LEGACY_HISTORY_KEY = "struct_merge.history"
+"""Where earlier versions stored the merge history. It is still read, and the next
+recorded merge moves its records to :data:`STATE_KEY` and removes it."""
 
 # TypeClass values (identical in every API version; compared as plain ints so that
 # objects from any binding version work).
@@ -213,6 +220,16 @@ def _base_name(base: Any) -> str:
         return name_text(target.name)
     registered = _registered(target)
     return name_text(registered.name) if registered is not None else ""
+
+
+def _same_reference(t: Any, ref: Any) -> bool:
+    """True when ``t`` is a named type reference with the type id and name of ``ref``."""
+    if t is None or _type_class(t) != _NAMED_REF:
+        return False
+    try:
+        return str(t.type_id) == str(ref.type_id) and name_text(t.name) == name_text(ref.name)
+    except Exception:
+        return False
 
 
 def _read_bases(t: Any) -> tuple:
@@ -409,11 +426,15 @@ def _type_items(bv: Any) -> list:
     return items
 
 
-def list_structures(bv: Any) -> tuple:
+def list_structures(
+    bv: Any, *, progress: Optional[Callable[[int, int], None]] = None, cancelled: Optional[Callable[[], bool]] = None
+) -> tuple:
     """``(infos sorted by name, {name: QualifiedName})`` for every structure and union."""
     infos = []
     qualified: dict[str, Any] = {}
-    for qname, t in _type_items(bv):
+    items = _type_items(bv)
+    for index, (qname, t) in enumerate(items):
+        _tick(index, len(items), progress, cancelled)
         if _type_class(t) != _STRUCTURE:
             continue
         name = name_text(qname)
@@ -468,14 +489,18 @@ def read_all_structures(
     return structs, warnings
 
 
-def read_type_graph(bv: Any) -> TypeGraph:
+def read_type_graph(
+    bv: Any, *, progress: Optional[Callable[[int, int], None]] = None, cancelled: Optional[Callable[[], bool]] = None
+) -> TypeGraph:
     """The view's named types with typedef definitions (structures only by name and width).
 
     Enough to compare types canonically (typedefs resolved) without reading every
     structure's members.
     """
     graph = TypeGraph()
-    for qname, t in _type_items(bv):
+    items = _type_items(bv)
+    for index, (qname, t) in enumerate(items):
+        _tick(index, len(items), progress, cancelled)
         name = name_text(qname)
         if not name or len(name) > MAX_NAME_LENGTH or name in graph:
             continue
@@ -872,7 +897,33 @@ class _Writer:
     def follow(self, t: Any) -> Any:
         for previous, current in self.moves:
             t = t.with_replaced_named_type_reference(previous, current)
+        if self.moves and _type_class(t) == _STRUCTURE:
+            t = self._follow_bases(t)
         return t
+
+    def _follow_bases(self, t: Any) -> Any:
+        """``t`` with base structures that name a moved type pointing at its new id.
+
+        Not every API version replaces named type references inside base
+        structures, so they are rebuilt here; this changes nothing when they were
+        replaced already.
+        """
+        bases = _bases_of(t)
+        replaced = []
+        changed = False
+        for base in bases:
+            target = getattr(base, "type", None)
+            for previous, current in self.moves:
+                if _same_reference(target, previous):
+                    base = binaryninja.BaseStructure(current, base.offset, base.width)
+                    changed = True
+                    break
+            replaced.append(base)
+        if not changed:
+            return t
+        builder = t.mutable_copy()
+        builder.base_structures = replaced
+        return builder.immutable_copy()
 
     def replace_bases(self, t: Any) -> Any:
         """``t`` with base structures that name an old type pointing at the kept one."""
@@ -993,7 +1044,8 @@ def apply_merge(
             builder = bv.get_type_by_name(qname).mutable_copy()
             builder.members = writer.members(struct, 0)
             builder.width = struct.size
-            defined[struct.name] = builder.immutable_copy()
+            # A base structure that is merged away (a referenced duplicate) names its target instead.
+            defined[struct.name] = writer.replace_bases(builder.immutable_copy())
             bv.define_user_type(qname, defined[struct.name])
         _follow_new_type_ids(bv, snapshot, plan, scan, writer, defined, result)
         _apply_named_sites(bv, snapshot, plan, writer, result)
@@ -1276,22 +1328,69 @@ def _remove_old(bv: Any, snapshot: Snapshot, plan: RewritePlan, result: ApplyRes
 # ------------------------------------------------------------------ history
 
 
-def load_history(bv: Any) -> tuple:
-    """``(records, problem)``; ``problem`` explains why a stored history was ignored."""
+_ABSENT = object()
+
+
+def _stored(bv: Any, key: str) -> Any:
+    """The metadata stored under ``key``, or ``_ABSENT``."""
     try:
-        raw = bv.query_metadata(HISTORY_KEY)
+        return bv.query_metadata(key)
     except KeyError:
-        return [], None
-    except Exception as exc:
-        return [], f"the merge history cannot be read: {exc}"
+        return _ABSENT
+
+
+def _parse_history(raw: Any) -> tuple:
     try:
         return loads_history(raw), None
+    except NewerHistoryError as exc:
+        return None, f"{exc}; it is left unchanged and this merge is not recorded"
     except ParseError as exc:
         return [], f"the stored merge history is unreadable and will be replaced ({exc})"
 
 
+def load_history(bv: Any) -> tuple:
+    """``(records, problem)``; ``problem`` explains why a stored history was ignored.
+
+    ``records`` is None when the history was written by a newer version of the
+    plugin: it must be left as it is (nothing may be appended to it).
+
+    The history is read from :data:`STATE_KEY`. A history that earlier versions
+    stored under :data:`LEGACY_HISTORY_KEY` is read as well and its records are
+    added after the current ones, so no merge recorded before an upgrade (or by
+    an earlier version afterwards) is lost; :func:`save_history` then removes it.
+    """
+    try:
+        current = _stored(bv, STATE_KEY)
+    except Exception as exc:
+        return [], f"the merge history cannot be read: {exc}"
+    try:
+        earlier = _stored(bv, LEGACY_HISTORY_KEY)
+    except Exception as exc:  # never replace or remove what could not be read
+        return None, (f"the merge history of an earlier version cannot be read ({exc}); "
+                      "it is left unchanged and this merge is not recorded")
+    if earlier is _ABSENT:
+        return ([], None) if current is _ABSENT else _parse_history(current)
+    old_records, old_problem = _parse_history(earlier)
+    if current is _ABSENT:
+        return old_records, old_problem
+    records, problem = _parse_history(current)
+    if records is None or old_records is None:  # a newer version wrote one of them: change neither
+        return None, problem if records is None else old_problem
+    return combine_records(records, old_records), "; ".join(p for p in (problem, old_problem) if p) or None
+
+
 def save_history(bv: Any, records: list) -> None:
-    bv.store_metadata(HISTORY_KEY, dumps_history(records))
+    """Store ``records`` (read with :func:`load_history`, plus new ones) under :data:`STATE_KEY`.
+
+    The copy of earlier versions under :data:`LEGACY_HISTORY_KEY` is removed
+    afterwards: :func:`load_history` already merged its records into ``records``.
+    """
+    bv.store_metadata(STATE_KEY, dumps_history(records))
+    try:
+        if _stored(bv, LEGACY_HISTORY_KEY) is not _ABSENT:
+            bv.remove_metadata(LEGACY_HISTORY_KEY)
+    except Exception as exc:  # the history is stored; the next load merges the old copy again, without duplicates
+        log_warn(f"the merge history of an earlier version could not be removed: {exc}")
 
 
 def record_for(merged: StructDef, plan: RewritePlan, policy: str, conflicts: int, result: ApplyResult,

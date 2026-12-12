@@ -84,6 +84,25 @@ def test_missing_binaryninja_is_tolerated(package_name, monkeypatch):
     assert bn.PluginCommand.registered == []
 
 
+def test_other_import_errors_propagate(package_name, monkeypatch):
+    monkeypatch.setitem(sys.modules, "fnmatch", None)  # plugin.py imports fnmatch
+    with pytest.raises(ImportError):
+        _load_root(package_name)
+    assert bn.PluginCommand.registered == []
+
+
+def test_registering_settings_again_does_not_warn(package_name, monkeypatch):
+    _load_root(package_name)
+    plugin = _plugin(package_name)
+    plugin._register_settings()  # e.g. the plugin is installed twice under different folder names
+    assert not bn.logged("warn")
+    # A key that really could not be registered is still reported.
+    monkeypatch.setattr(bn.Settings, "register_setting", lambda self, key, properties: False)
+    monkeypatch.setattr(bn.Settings, "contains", lambda self, key: key != plugin.SETTING_THRESHOLD)
+    plugin._register_settings()
+    assert bn.logged("warn") == [f"could not register setting {plugin.SETTING_THRESHOLD}"]
+
+
 def test_registered_commands_are_guarded(package_name):
     _load_root(package_name)
     for entry in bn.PluginCommand.registered:

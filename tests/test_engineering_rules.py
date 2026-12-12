@@ -115,29 +115,107 @@ def test_entry_point_matches_the_required_shape():
     first = handler.body[0]
     assert isinstance(first, ast.ImportFrom) and first.level == 1
     assert first.module == "struct_merge.plugin" and [(a.name, a.asname) for a in first.names] == [("register", "_r")]
-    assert [type(handler.handlers[0].type).__name__, handler.handlers[0].type.id] == ["Name", "ImportError"]
+    (except_clause,) = handler.handlers
+    assert [type(except_clause.type).__name__, except_clause.type.id] == ["Name", "ImportError"]
+    # Only a missing Binary Ninja is tolerated; every other import error is re-raised.
+    assert except_clause.name == "_exc"
+    (guard,) = except_clause.body
+    assert isinstance(guard, ast.If) and not guard.orelse
+    assert len(guard.body) == 1 and isinstance(guard.body[0], ast.Raise) and guard.body[0].exc is None
+    condition = ast.unparse(guard.test)
+    assert "binaryninja" in condition and "__package__" in condition and "_exc.name" in condition
 
 
 DANGEROUS_CALLS = {"eval", "exec", "compile", "__import__", "breakpoint", "input"}
 DANGEROUS_MODULES = {
     "subprocess", "socket", "ssl", "urllib", "http", "ftplib", "smtplib", "telnetlib", "requests",
-    "pickle", "marshal", "shelve", "ctypes", "multiprocessing", "webbrowser",
+    "pickle", "marshal", "shelve", "ctypes", "multiprocessing", "webbrowser", "asyncio",
 }
-DANGEROUS_OS = {"system", "popen", "spawnl", "spawnv", "execv", "execl", "startfile", "fork"}
+DANGEROUS_OS = {
+    "system", "popen", "startfile", "fork", "forkpty", "remove", "unlink",
+    "spawnl", "spawnle", "spawnlp", "spawnlpe", "spawnv", "spawnve", "spawnvp", "spawnvpe",
+    "posix_spawn", "posix_spawnp",
+    "execl", "execle", "execlp", "execlpe", "execv", "execve", "execvp", "execvpe",
+}
+
+
+def _os_aliases(tree: ast.AST) -> set:
+    """Names bound to the ``os`` module (``import os``, ``import os as x``)."""
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "os":
+                    names.add(alias.asname or "os")
+    return names | {"os"}
 
 
 @pytest.mark.parametrize("path", PACKAGE_FILES, ids=_rel)
 def test_no_dynamic_code_processes_or_network(path):
     tree = _tree(path)
-    for level, module, _ in _imports(tree):
+    for level, module, names in _imports(tree):
         assert level or module.split(".")[0] not in DANGEROUS_MODULES, f"{_rel(path)} imports {module}"
+        if not level and module == "os":
+            dangerous = sorted(set(names) & DANGEROUS_OS)
+            assert not dangerous, f"{_rel(path)} imports {dangerous} from os"
+    aliases = _os_aliases(tree)
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             func = node.func
             if isinstance(func, ast.Name):
                 assert func.id not in DANGEROUS_CALLS, f"{_rel(path)}:{node.lineno} calls {func.id}"
-            if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "os":
+            if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id in aliases:
                 assert func.attr not in DANGEROUS_OS, f"{_rel(path)}:{node.lineno} calls os.{func.attr}"
+
+
+def test_the_rule_checks_catch_what_they_are_meant_to():
+    sample = ast.parse(
+        "import os as o\nfrom os import system\nimport asyncio\no.remove('x')\nos.posix_spawn('x', [], {})\n"
+    )
+    assert _os_aliases(sample) == {"o", "os"}
+    imported = [(module, names) for level, module, names in _imports(sample)]
+    assert ("os", ["system"]) in imported and ("asyncio", []) in imported
+    calls = [node.func.attr for node in ast.walk(sample) if isinstance(node, ast.Call)
+             and isinstance(node.func, ast.Attribute)]
+    assert set(calls) <= DANGEROUS_OS and "asyncio" in DANGEROUS_MODULES
+
+
+_FILE_IO_MODULES = {"os", "io", "pathlib", "shutil", "tempfile", "glob", "fileinput", "sqlite3", "zipfile", "tarfile"}
+
+
+@pytest.mark.parametrize("path", CORE_FILES, ids=_rel)
+def test_core_does_no_file_io(path):
+    tree = _tree(path)
+    for level, module, _ in _imports(tree):
+        assert level or module.split(".")[0] not in _FILE_IO_MODULES, f"{_rel(path)} imports {module}"
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            assert node.func.id != "open", f"{_rel(path)}:{node.lineno} opens a file"
+
+
+def _shipped_files() -> list:
+    """Every file of the repository that is published (no caches or local build output)."""
+    skipped = {".git", "__pycache__", ".pytest_cache", "htmlcov", "dist"}
+    found = []
+    for directory, subdirectories, files in os.walk(ROOT):
+        subdirectories[:] = [name for name in subdirectories if name not in skipped and not name.endswith(".egg-info")]
+        found.extend(os.path.join(directory, name) for name in files
+                     if name != ".coverage" and not name.endswith((".pyc", ".bndb")))
+    return sorted(found)
+
+
+def test_no_personal_paths_or_attribution_in_shipped_files():
+    # The patterns are assembled so that this file does not match itself.
+    home = "/" + "Users" + "/"
+    forbidden = (
+        "c:" + home.lower(), "c:\\" + "users\\", "c:" + "/tools/", "c:\\" + "tools\\", "/" + "home/",
+        "appdata" + "/local/temp", "co-authored" + "-by", "generated " + "with claude", "anthro" + "pic",
+    )
+    for path in _shipped_files():
+        with open(path, "rb") as handle:
+            text = handle.read().decode("utf-8", errors="replace").lower().replace("\\\\", "\\")
+        for phrase in forbidden:
+            assert phrase not in text, f"{_rel(path)} contains {phrase!r}"
 
 
 @pytest.mark.parametrize("path", PACKAGE_FILES + TEST_FILES, ids=_rel)

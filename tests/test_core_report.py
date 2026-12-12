@@ -11,6 +11,7 @@ from struct_merge.core.history import MergeRecord
 from struct_merge.core.merge import MergePolicy, merge_structs
 from struct_merge.core.models import Member, MergeConflict
 from struct_merge.core.report import (
+    INVISIBLE_CHARACTERS,
     MAX_CELL,
     MAX_GROUP_NAMES,
     MAX_GROUPS,
@@ -62,6 +63,21 @@ def test_md_escape(text, expected):
 def test_md_escape_clips():
     text = md_escape("x" * 1000)
     assert len(text) == MAX_CELL and text.endswith("...")
+
+
+_BIDI_AND_C1 = set("؜‎‏‪‫‬‭‮⁦⁧⁨⁩") | {
+    chr(code) for code in range(0x80, 0xA0)
+}
+
+
+def test_bidirectional_and_c1_controls_are_dropped():
+    assert md_escape("a‮b⁦c\x85d") == "abcd"
+    assert set(INVISIBLE_CHARACTERS) == {ord(ch) for ch in _BIDI_AND_C1}
+    name = "Kept‮⁧struct_2⁩‏\x9b"
+    doc = Document(name).heading(name).paragraph(name).bullets([name, Link(name, 0x10)]).table([name], [[name]])
+    for rendered in (doc.markdown(), doc.text()):
+        assert not _BIDI_AND_C1 & set(rendered) and "Keptstruct" in rendered
+    assert md_escape("café 名前") == "café 名前"  # other characters stay
 
 
 def test_document_rendering():

@@ -79,6 +79,12 @@ def test_types_and_references():
     with pytest.raises(TypeError):
         view.define_user_type("X", "int x")
     assert bn.QualifiedName(["a", "b"]) == "a::b" and bn.QualifiedName(b"x") == ["x"]
+    name = bn.QualifiedName([b"ns", "T", 3], join=".")
+    assert (name.name, name.join, str(name), len(name), list(name)) == (["ns", "T", "3"], ".", "ns.T.3", 3, ["ns", "T", "3"])
+    assert bn.QualifiedName(name, ".") == name and bn.QualifiedName(name).name is not name.name
+    assert bn.QualifiedName(name) == "ns::T::3"  # the components are copied, the separator is not
+    assert bn.QualifiedName() == [] and bn.QualifiedName(7) == [] and bn.QualifiedName("a") != bn.QualifiedName("a", ".")
+    assert hash(bn.QualifiedName(["a", "b"])) == hash("a::b") and bn.QualifiedName("a").__eq__(1) is NotImplemented
 
 
 def test_builders_and_functions():

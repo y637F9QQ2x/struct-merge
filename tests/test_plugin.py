@@ -8,7 +8,7 @@ import binaryninja as bn
 from _builders import INT32, INT64, UINT32, add_struct, new_view, ptr, sample_view
 from struct_merge import bn_adapter as adapter
 from struct_merge import plugin
-from struct_merge.core.history import loads_history
+from struct_merge.core.history import MergeRecord, dumps_history, loads_history
 
 YES = bn.MessageBoxButtonResult.YesButton
 NO = bn.MessageBoxButtonResult.NoButton
@@ -102,8 +102,12 @@ def test_command_table_and_settings():
     assert bn.Settings.schema[plugin.SETTING_POLICY]["enum"] == ["prefer_named", "prefer_wider", "union_on_conflict"]
 
 
-def test_settings_registration_failure_is_logged():
-    plugin._register_settings()  # the keys exist already
+def test_settings_registration_failure_is_logged(monkeypatch):
+    plugin._register_settings()  # the keys exist already: Binary Ninja refuses them, which is no failure
+    assert bn.logged("warn", "could not register setting") == []
+    monkeypatch.setattr(bn.Settings, "register_setting", lambda self, key, properties: False)
+    monkeypatch.setattr(bn.Settings, "contains", lambda self, key: False)
+    plugin._register_settings()  # nothing could be registered
     assert len(bn.logged("warn", "could not register setting")) == 6
 
 
@@ -543,12 +547,18 @@ def test_pattern_selection_respects_the_input_limit(monkeypatch):
     assert questions()[0]["text"].startswith("Merge struct_7 into Node?")
 
 
-def test_empty_pattern_and_cancelled_pattern():
+def test_empty_pattern_and_cancelled_pattern(monkeypatch):
     sample = sample_view()
+    read = []
+    monkeypatch.setattr(adapter, "snapshot_types", lambda *args, **kwargs: read.append(args))
     bn.queue_answers("get_large_choice_input", 1, 0, 0)  # Node, pattern (empty), pattern (cancelled)
     bn.queue_answers("get_text_line_input", "  ")
     plugin.merge_structures(sample.view)
-    assert bn.BackgroundTaskThread.started == [] and errors() == []
+    # Only the job that lists the structures and asks ran; the merge itself never started.
+    assert [job.title for job in bn.BackgroundTaskThread.started] == ["Merge Structures"]
+    assert read == [] and errors() == [] and bn.reports == [] and sample.view.transactions == []
+    assert bn.logged("info", "Merge Structures: cancelled")
+    assert not adapter.session_lock(sample.view).locked()
 
 
 def test_closing_the_dialog_after_a_choice_means_done():
@@ -1045,6 +1055,174 @@ def test_job_notify_falls_back_to_the_log(monkeypatch):
     monkeypatch.setattr(bn, "show_message_box", broken)
     job.notify("text", error=True)
     assert bn.logged("error", "text")
+
+
+def test_a_job_cancelled_while_comparing_stops_quietly(monkeypatch):
+    sample = sample_view()
+    original_step = plugin._Job.step
+
+    def step(self, text):
+        original_step(self, text)
+        if text == "comparing structures":
+            self.cancel()  # the user presses Cancel while the core searches for duplicates
+
+    monkeypatch.setattr(plugin._Job, "step", step)
+    plugin.find_duplicates(sample.view)
+    assert bn.logged("info", "Find Duplicate Structures: cancelled")
+    assert errors() == [] and bn.reports == [] and not adapter.session_lock(sample.view).locked()
+
+
+def test_structures_are_listed_in_the_background(monkeypatch):
+    running = []
+    original_run = plugin._Job.run
+
+    def run(self):
+        running.append(self.title)
+        try:
+            original_run(self)
+        finally:
+            running.pop()
+
+    listed = []
+    original_list = adapter.list_structures
+
+    def list_structures(*args, **kwargs):
+        listed.append(list(running))
+        return original_list(*args, **kwargs)
+
+    monkeypatch.setattr(plugin._Job, "run", run)
+    monkeypatch.setattr(adapter, "list_structures", list_structures)
+    sample = sample_view()
+    view = sample.view
+    choose_node_struct_7_struct_2(confirm=NO)
+    plugin.merge_structures(view)  # declined: kept as a preview
+    bn.queue_answers("get_large_choice_input", 1, 1, 0)
+    plugin.preview_merge(view)
+    bn.queue_answers("get_large_choice_input", 1, 0)
+    plugin.compare_structures(view)
+    bn.queue_answers("get_large_choice_input", 2, 0)
+    plugin.merge_here_address(view, 0x400010)  # declined by default
+    bn.queue_answers("get_large_choice_input", 0)
+    plugin.compare_here_address(view, 0x400010)
+    boxes_before = len(bn.message_boxes)
+    plugin.compare_structures(view)  # the first dialog is closed: nothing is shown
+    assert len(bn.message_boxes) == boxes_before
+    assert listed == [["Merge Structures"], ["Preview Merge"], ["Compare Structures"], ["Merge Structures"],
+                      ["Compare Structures"], ["Compare Structures"]]
+    assert errors() == [] and view.get_type_by_name("struct_7") is not None
+    titles = [report["title"] for report in bn.reports]
+    assert titles.count("Struct Merge: Merge preview: Node") == 2
+    assert "Struct Merge: Compare Node and struct_7" in titles
+    assert "Struct Merge: Merge preview: struct_2" in titles
+    assert any(title.startswith("Struct Merge: Compare struct_2 and ") for title in titles)
+    assert [box["text"].split("?")[0] for box in questions()] == ["Merge struct_7, struct_2 into Node",
+                                                                   "Merge Node into struct_2"]
+
+
+def test_reports_are_rendered_in_the_background(monkeypatch):
+    def run_commands(view) -> list:
+        plugin.find_duplicates(view)
+        bn.queue_answers("get_large_choice_input", 1, 1, 0)
+        plugin.preview_merge(view)
+        choose_node_struct_7_struct_2()
+        plugin.merge_structures(view)
+        plugin.show_history(view)
+        return [(report["title"], report["contents"], report["plaintext"]) for report in bn.reports]
+
+    expected = run_commands(sample_view().view)
+    bn.reset()
+    plugin._register_settings()
+    plugin._PREVIEWS.clear()
+    inside: list = []
+    on_main_thread: list = []
+    original_on_main = plugin._Job.on_main
+
+    def on_main(self, func):
+        def marked():
+            inside.append(True)
+            try:
+                return func()
+            finally:
+                inside.pop()
+
+        return original_on_main(self, marked)
+
+    original_markdown = plugin.Document.markdown
+    original_text = plugin.Document.text
+
+    def markdown(self):
+        on_main_thread.extend(["markdown"] if inside else [])
+        return original_markdown(self)
+
+    def text(self):
+        on_main_thread.extend(["text"] if inside else [])
+        return original_text(self)
+
+    monkeypatch.setattr(plugin._Job, "on_main", on_main)
+    monkeypatch.setattr(plugin.Document, "markdown", markdown)
+    monkeypatch.setattr(plugin.Document, "text", text)
+    shown = run_commands(sample_view().view)
+    assert on_main_thread == []
+    assert [title for title, _, _ in shown] == [title for title, _, _ in expected]
+    # The same reports; only the history's timestamp may differ between the two runs.
+    assert shown[:-1] == expected[:-1] and len(shown) == len(expected) == 5
+
+
+def test_a_newer_history_is_left_alone(monkeypatch):
+    sample = sample_view()
+    newer = '{"records":[{"anything":"from a later version"}],"version":4}'
+    sample.view.store_metadata(adapter.HISTORY_KEY, newer)
+    choose_node_struct_7_struct_2()
+    plugin.merge_structures(sample.view)
+    assert sample.view.get_type_by_name("struct_2") is None  # the merge itself is done
+    assert sample.view.query_metadata(adapter.HISTORY_KEY) == newer
+    assert bn.logged("warn", "written by a newer version of Struct Merge; it is left unchanged")
+    plugin.show_history(sample.view)
+    report = bn.reports[-1]["plaintext"]
+    assert "No structures have been merged" in report and "written by a newer version of Struct Merge" in report
+    # A corrupt history is still replaced.
+    fresh = sample_view()
+    fresh.view.store_metadata(adapter.HISTORY_KEY, "not json")
+    choose_node_struct_7_struct_2()
+    plugin.merge_structures(fresh.view)
+    assert len(history(fresh.view)) == 1 and bn.logged("warn", "unreadable and will be replaced")
+
+
+def test_a_history_of_an_earlier_version_is_kept_on_upgrade():
+    sample = sample_view()
+    earlier = MergeRecord("Old", ["struct_9"], "prefer_wider", 8, 1, 0, 2, ["struct_9"], "2026-11-29T10:15:00+00:00")
+    sample.view.store_metadata(adapter.LEGACY_HISTORY_KEY, dumps_history([earlier]))
+    plugin.show_history(sample.view)
+    assert "Old" in bn.reports[-1]["plaintext"]  # shown before anything is moved
+    choose_node_struct_7_struct_2()
+    plugin.merge_structures(sample.view)
+    assert sample.view.get_type_by_name("struct_2") is None
+    stored = history(sample.view)
+    assert stored[0] == earlier and [r.target for r in stored] == ["Old", "Node"]
+    assert adapter.LEGACY_HISTORY_KEY not in sample.view.metadata_store
+    plugin.show_history(sample.view)
+    report = bn.reports[-1]["plaintext"]
+    assert "Old" in report and "Node" in report
+
+
+def test_previews_of_many_files_are_bounded():
+    views = [new_view() for _ in range(10)]
+    assert len({view.file.session_id for view in views}) == 10
+    requests = [plugin._Request(f"T{i}", [f"T{i}", "x"]) for i in range(10)]
+    for view, request in zip(views, requests):
+        plugin._store_preview(view, request)
+    assert len(plugin._PREVIEWS) == plugin._MAX_PREVIEWS == 8
+    assert [plugin._has_preview(view) for view in views] == [False, False] + [True] * 8
+    assert plugin._take_preview(views[-1]) is requests[-1] and plugin._take_preview(views[0]) is None
+    again = plugin._Request("T2b", ["T2b", "y"])
+    plugin._store_preview(views[2], again)  # storing again makes it the newest
+    plugin._store_preview(views[0], requests[0])
+    assert plugin._take_preview(views[2]) is again and not plugin._has_preview(views[3])
+
+
+def test_labels_drop_bidirectional_and_c1_controls():
+    assert plugin._label("a‮b⁦c\x85d\x9b") == "abcd"
+    assert plugin._label("café") == "café"
 
 
 def test_job_reports_structured_errors():

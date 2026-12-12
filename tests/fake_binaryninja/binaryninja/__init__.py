@@ -2,9 +2,12 @@
 
 Only the parts Struct Merge uses (plus a few basics such as bytes, segments,
 sections, symbols and comments) are modelled. Class, method and parameter names
-follow the real API (``binaryninja`` 5.x); ``tests/test_api_conformance.py``
-checks them against the real sources when an installation is found. Everything
-records what happened so tests can assert on it.
+and enumeration values follow the public Binary Ninja Python API documentation,
+so that the plugin code runs unchanged against this stand-in;
+``tests/test_api_conformance.py`` checks them against the real sources when an
+installation is found. The implementation is written independently: no code
+from Binary Ninja's Python API (Copyright Vector 35 Inc., MIT license) is
+copied. Everything records what happened so tests can assert on it.
 """
 
 from __future__ import annotations
@@ -528,52 +531,57 @@ def show_plain_text_report(title: str, contents: str) -> None:
 # ---------------------------------------------------------------------- names
 
 
+def _name_part(part: Any) -> str:
+    return str(part, "utf-8") if isinstance(part, bytes) else str(part)
+
+
+def _name_parts(name: Any) -> list[str]:
+    """The components of a name given as text, bytes, a sequence of components or a QualifiedName."""
+    if isinstance(name, QualifiedName):
+        return list(name.name)
+    if isinstance(name, (list, tuple)):
+        return [_name_part(part) for part in name]
+    return [_name_part(name)] if isinstance(name, (str, bytes)) else []
+
+
 class QualifiedName:
-    """Mirror of ``binaryninja.types.QualifiedName`` (a list of name components)."""
+    """Stand-in for ``binaryninja.types.QualifiedName``: name components shown joined by ``join``."""
 
     def __init__(self, name: Any = None, join: str = "::") -> None:
-        self._name: list[str] = []
-        if isinstance(name, str):
-            self._name = [name]
-        elif isinstance(name, bytes):
-            self._name = [name.decode("utf-8")]
-        elif isinstance(name, QualifiedName):
-            self._name = list(name._name)
-        elif isinstance(name, (list, tuple)):
-            self._name = [item.decode("utf-8") if isinstance(item, bytes) else str(item) for item in name]
-        self._join = join
+        self._parts: list[str] = _name_parts(name)
+        self._separator = join
 
     @property
     def name(self) -> list[str]:
-        return self._name
+        return self._parts
 
     @property
     def join(self) -> str:
-        return self._join
+        return self._separator
 
     def __str__(self) -> str:
-        return self._join.join(self._name)
+        return self._separator.join(self._parts)
 
     def __repr__(self) -> str:
         return repr(str(self))
 
     def __len__(self) -> int:
-        return len(self._name)
+        return len(self._parts)
 
     def __eq__(self, other: object) -> bool:
-        if isinstance(other, str):
-            return str(self) == other
-        if isinstance(other, list):
-            return self._name == other
         if isinstance(other, QualifiedName):
-            return self._name == other._name and self._join == other._join
+            return (self._parts, self._separator) == (other.name, other.join)
+        if isinstance(other, list):
+            return other == self._parts
+        if isinstance(other, str):
+            return other == str(self)
         return NotImplemented
 
     def __hash__(self) -> int:
         return hash(str(self))
 
     def __iter__(self) -> Iterator[str]:
-        return iter(self._name)
+        return iter(self._parts)
 
 
 def _qname(name: Any) -> QualifiedName:
@@ -678,9 +686,9 @@ class Type:
 
     def with_replaced_named_type_reference(self, from_ref: "NamedTypeReferenceType", to_ref: "NamedTypeReferenceType") -> "Type":
         if not isinstance(from_ref, NamedTypeReferenceType):
-            raise ValueError("from_ref must be a NamedTypeReferenceType")
+            raise ValueError("the reference to replace is not a named type reference")
         if not isinstance(to_ref, NamedTypeReferenceType):
-            raise ValueError("to_ref must be a NamedTypeReferenceType")
+            raise ValueError("the replacement is not a named type reference")
 
         def replace(ntr: NamedTypeReferenceType) -> Optional[NamedTypeReferenceType]:
             if ntr.type_id == from_ref.type_id and ntr.name == from_ref.name:
@@ -726,7 +734,7 @@ class Type:
         width: Optional[int] = None,
     ) -> "PointerType":
         if arch is None and width is None:
-            raise ValueError("Must specify either an architecture or a width to create a pointer")
+            raise ValueError("a pointer needs an architecture or an explicit width")
         return PointerType(type, width if width is not None else arch.address_size, bool(const))
 
     @staticmethod
@@ -1044,7 +1052,7 @@ class StructureType(Type):
         for member in self._members:
             if member.name == name:
                 return _copy_member(member)
-        raise ValueError(f"Member {name} is not part of structure")
+        raise ValueError(f"the structure has no member named {name!r}")
 
     def _identity(self) -> tuple:
         return (
@@ -1151,7 +1159,7 @@ class NamedTypeReferenceType(Type):
         current: Optional[Type] = bv.get_type_by_id(self._type_id)
         while isinstance(current, NamedTypeReferenceType):
             if current.type_id in seen:
-                raise TypeError("Can't get target for recursively defined type")
+                raise TypeError("the named type reference leads back to itself")
             seen.add(current.type_id)
             current = bv.get_type_by_id(current.type_id)
         return current
@@ -1244,7 +1252,7 @@ class StructureBuilder:
             elif isinstance(member, (Type, StructureBuilder)):
                 self.append(member, "")
             else:
-                raise ValueError(f"Structure member type {member} not supported")
+                raise ValueError(f"{member!r} cannot be added as a structure member")
 
     def _insert(
         self, type: Any, name: str, offset: int, overwrite: bool, access: Any, scope: Any, bit_position: int, bit_width: int
@@ -1802,7 +1810,7 @@ class FakeBinaryView:
 
     def read(self, addr: int, length: int) -> bytes:
         if addr < 0 or length < 0:
-            raise ValueError("length and address must both be positive")
+            raise ValueError("the address and the length must not be negative")
         offset = addr - self._start
         if offset < 0:
             return b""
@@ -1810,7 +1818,7 @@ class FakeBinaryView:
 
     def write(self, addr: int, data: Any, except_on_relocation: bool = True) -> int:
         if not isinstance(data, (bytes, bytearray, str)):
-            raise TypeError("Must be bytes, bytearray, or str")
+            raise TypeError("write() takes bytes, a bytearray or a str")
         payload = data.encode("charmap") if isinstance(data, str) else bytes(data)
         offset = addr - self._start
         if offset < 0 or offset >= len(self._data):
@@ -1897,7 +1905,7 @@ class FakeBinaryView:
         if isinstance(type_obj, str):
             raise TypeError("the fake does not parse type strings")
         if name is None:
-            raise ValueError("name can only be None if named type is derived from string passed to type_obj")
+            raise ValueError("the fake needs the name of the type to define")
         self._check_fail("define_user_type", str(_qname(name)))
         type_obj = type_obj.immutable_copy()
         if not isinstance(type_obj, Type):

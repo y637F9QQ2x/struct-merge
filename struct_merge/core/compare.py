@@ -33,11 +33,19 @@ import heapq
 import re
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Iterable, Optional
+from typing import Callable, Iterable, Optional
 
 from .canon import TypeCanon, alias_member, flat_key, flat_members, identity_key, layout_key, shape_key
+from .checks import poll_cancelled
 from .errors import MergeError
-from .limits import MAX_COMPARE_CONFLICTS, MAX_COMPARE_PAIR_CHECKS, MAX_MERGE_INPUTS, MAX_SCAN_STRUCTS, MAX_SIMILAR_PAIR_CHECKS
+from .limits import (
+    MAX_COMPARE_CONFLICTS,
+    MAX_COMPARE_PAIR_CHECKS,
+    MAX_MERGE_INPUTS,
+    MAX_SCAN_STRUCTS,
+    MAX_SIMILAR_PAIR_CHECKS,
+    MAX_SIMILAR_WORK,
+)
 from .models import (
     CONFLICT_LAYOUT,
     CONFLICT_NAME,
@@ -448,7 +456,11 @@ def _member_refs(member: Member, names: set) -> tuple:
 
 
 def duplicate_classes(
-    structs: Iterable[StructDef], *, exact: bool = True, canon: Optional[TypeCanon] = None
+    structs: Iterable[StructDef],
+    *,
+    exact: bool = True,
+    canon: Optional[TypeCanon] = None,
+    cancelled: Optional[Callable[[], bool]] = None,
 ) -> dict:
     """``{name: class number}``: structures in one class are duplicates of each other.
 
@@ -457,7 +469,9 @@ def duplicate_classes(
     must lead to structures of the same class: the classes are refined until
     that holds (the coarsest stable partition), so linked families of duplicates
     (``struct_2 -> struct_3`` and ``struct_7 -> struct_8``) are recognized together.
-    Structures without a name are left out.
+    Structures without a name are left out. Classes are numbered in the order in
+    which their first structure appears. ``cancelled`` is polled during the
+    refinement; :class:`.errors.Cancelled` is raised when it returns True.
     """
     items = [s for s in _check_structs(structs, "duplicate_classes") if s.name]
     if canon is None:
@@ -465,7 +479,8 @@ def duplicate_classes(
     names = {s.name for s in items}
     initial: dict[str, tuple] = {}
     references: dict[str, tuple] = {}
-    for struct in items:
+    for number, struct in enumerate(items):
+        poll_cancelled(cancelled, number)
         if struct.name in initial:
             continue
         members = sorted(struct.data_members, key=lambda m: (layout_key(m), m.name))
@@ -483,16 +498,83 @@ def duplicate_classes(
         references[struct.name] = tuple(_member_refs(m, names) for m in members) + (
             tuple(b.name for b in sorted(struct.bases, key=lambda b: b.offset) if b.name in names),
         )
-    classes = _number(initial)
-    while True:
-        refined = {
-            name: (classes[name], tuple(tuple(classes[r] for r in refs) for refs in references[name]))
-            for name in classes
-        }
-        renumbered = _number(refined)
-        if len(set(renumbered.values())) == len(set(classes.values())):
-            return renumbered
-        classes = renumbered
+    return _refine(initial, references, cancelled)
+
+
+def _refine(initial: dict, references: dict, cancelled: Optional[Callable[[], bool]]) -> dict:
+    """The coarsest partition of ``initial``'s keys that refines it and is stable under ``references``.
+
+    Two names stay in one class only while, position by position, their
+    references lead to names of the same class. A worklist keeps the work
+    near-linear: only names that refer to a name whose class changed are looked
+    at again, and when a class splits, its largest part keeps the class number
+    (so a name changes class O(log n) times). Each round computes every
+    signature from the classes as they were when the round started, and applies
+    the splits only at its end. The result is numbered by first appearance in
+    ``initial`` (:func:`_number`), exactly like the plain fixpoint iteration.
+    """
+    cls = _number(initial)
+    members: dict[int, set] = {}
+    for name, number in cls.items():
+        members.setdefault(number, set()).add(name)
+    preds: dict[str, set] = {}
+    for name, groups in references.items():
+        for refs in groups:
+            for ref in refs:
+                preds.setdefault(ref, set()).add(name)
+    next_id = len(members)
+    dirty = set(initial)
+    polls = 0
+
+    def signature(name: str) -> tuple:
+        return tuple(tuple(cls[ref] for ref in refs) for refs in references[name])
+
+    while dirty:
+        poll_cancelled(cancelled, polls)
+        polls += 1
+        by_class: dict[int, dict[tuple, list]] = {}
+        for name in dirty:
+            poll_cancelled(cancelled, polls)
+            polls += 1
+            by_class.setdefault(cls[name], {}).setdefault(signature(name), []).append(name)
+        moves: list = []
+        for number, parts in by_class.items():
+            group = members[number]
+            dirty_count = sum(len(part) for part in parts.values())
+            if dirty_count < len(group):
+                # The members that are not dirty share one signature (only references to names whose
+                # class changed can change it); the dirty members with that signature stay with them.
+                steady = next(name for name in group if name not in dirty)
+                stay = parts.pop(signature(steady), [])
+                stay_size = len(group) - dirty_count + len(stay)
+            else:
+                first = max(parts, key=lambda key: len(parts[key]))
+                stay = parts.pop(first)
+                stay_size = len(stay)
+            if not parts:
+                continue  # the class does not split
+            largest = max(parts, key=lambda key: len(parts[key]))
+            if len(parts[largest]) <= stay_size:
+                moves.extend((number, part) for part in parts.values())
+                continue
+            # A part is larger than the members that stay: it keeps the number, everything else moves
+            # (the members that stay are then fewer than that part, so listing them is cheap).
+            keep = set(parts.pop(largest))
+            others: set = set()
+            for part in parts.values():
+                others.update(part)
+            moves.extend((number, part) for part in parts.values())
+            moves.append((number, [name for name in group if name not in keep and name not in others]))
+        dirty = set()
+        for number, part in moves:
+            new = next_id
+            next_id += 1
+            members[number].difference_update(part)
+            members[new] = set(part)
+            for name in part:
+                cls[name] = new
+                dirty.update(preds.get(name, ()))
+    return _number({name: cls[name] for name in initial})
 
 
 def _number(keys: dict) -> dict:
@@ -861,18 +943,34 @@ def _compatible(left: _Profile, right: _Profile) -> bool:
     return against == 0
 
 
-def _pair_score(a: _Profile, b: _Profile, cache: dict) -> Optional[float]:
+class _OutOfWork(Exception):
+    """The search for similar structures used up its work budget (raised and caught inside this module)."""
+
+
+def _charge(budget: Optional[list], amount: int) -> None:
+    """Add ``amount`` to ``budget[0]``; :class:`_OutOfWork` when it was used up already."""
+    if budget is None:
+        return
+    if budget[0] > MAX_SIMILAR_WORK:
+        raise _OutOfWork()
+    budget[0] += amount
+
+
+def _pair_score(a: _Profile, b: _Profile, cache: dict, budget: Optional[list] = None) -> Optional[float]:
     """:func:`similarity_score` of two single-structure profiles; None when they are not :func:`_compatible`.
 
     ``cache`` remembers pairs across calls (the profiles outlive the search).
+    ``budget`` (``[work done]``) is charged for every pair that is not cached yet.
     """
     pair = (id(a), id(b)) if id(a) < id(b) else (id(b), id(a))
     if pair not in cache:
+        _charge(budget, 2 * min(len(a.places), len(b.places)))
         cache[pair] = _score(a, b) if _compatible(a, b) else None
     return cache[pair]
 
 
-def _joinable(left: _Profile, right: _Profile, cache: dict, threshold: float = 0.5) -> Optional[float]:
+def _joinable(left: _Profile, right: _Profile, cache: dict, threshold: float = 0.5,
+              budget: Optional[list] = None) -> Optional[float]:
     """The lowest pairwise score of two groups as one, or None when they cannot be one similar group.
 
     The groups as a whole must be :func:`_compatible`, and every two structures
@@ -884,8 +982,10 @@ def _joinable(left: _Profile, right: _Profile, cache: dict, threshold: float = 0
     before its first join; later joins only add the pairs across the two groups
     (the pairs inside each were checked when it was formed). The result is
     the lowest score of the pairs checked, so the group's score is the lowest
-    score of any two of its structures.
+    score of any two of its structures. ``budget`` (``[work done]``) is charged
+    for the comparisons; :class:`_OutOfWork` is raised once it is used up.
     """
+    _charge(budget, min(len(left.places), len(right.places)))
     if not _compatible(left, right):
         return None
     lowest: Optional[float] = None
@@ -894,7 +994,7 @@ def _joinable(left: _Profile, right: _Profile, cache: dict, threshold: float = 0
         if not side.paired:
             pairs.extend((a, b) for i, a in enumerate(side.singles) for b in side.singles[i + 1:])
     for a, b in pairs:
-        score = _pair_score(a, b, cache)
+        score = _pair_score(a, b, cache, budget)
         if score is None or score < threshold:
             return None
         lowest = score if lowest is None else min(lowest, score)
@@ -907,6 +1007,7 @@ def scan_duplicates(
     canon: Optional[TypeCanon] = None,
     similar: bool = True,
     threshold: float = 0.5,
+    cancelled: Optional[Callable[[], bool]] = None,
 ) -> DuplicateScan:
     """Disjoint groups of merge candidates (see the module documentation).
 
@@ -917,7 +1018,11 @@ def scan_duplicates(
     every other one (no layout conflict, no incompatible types, no two different
     real structure names, no member place with two different real member names)
     and every two of them score at least ``threshold``; groups never exceed the
-    number of structures one merge accepts.
+    number of structures one merge accepts. The similarity search stops (and the
+    result is marked ``truncated``) after :data:`.limits.MAX_SIMILAR_PAIR_CHECKS`
+    pairs or :data:`.limits.MAX_SIMILAR_WORK` compared member places.
+    ``cancelled`` is polled during the search; :class:`.errors.Cancelled` is
+    raised when it returns True.
     """
     items = _check_structs(structs, "scan_duplicates")
     if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not 0.0 <= threshold <= 1.0:
@@ -932,7 +1037,7 @@ def scan_duplicates(
             seen.add(struct.name)
             unique.append(struct)
     position = {s.name: index for index, s in enumerate(unique)}
-    exact_classes = duplicate_classes(unique, exact=True, canon=canon)
+    exact_classes = duplicate_classes(unique, exact=True, canon=canon, cancelled=cancelled)
     by_layout: dict[tuple, list[StructDef]] = {}
     for struct in unique:
         by_layout.setdefault(layout_signature(struct), []).append(struct)
@@ -940,7 +1045,11 @@ def scan_duplicates(
     parts = [part for members in by_layout.values() for part in _split_identical(members, exact_classes)]
     clusters: list = [(part, None, None) for part in parts]
     if similar:
-        clusters, truncated = _combine([_Profile(members, canon) for members in parts], threshold)
+        profiles = []
+        for number, members in enumerate(parts):
+            poll_cancelled(cancelled, number)
+            profiles.append(_Profile(members, canon))
+        clusters, truncated = _combine(profiles, threshold, cancelled=cancelled)
     groups = []
     for cluster, profile, score in clusters:
         members = sorted(cluster, key=lambda s: position[s.name])
@@ -960,7 +1069,7 @@ def scan_duplicates(
     return DuplicateScan(groups, len(items), truncated, similar)
 
 
-def _combine(units: list, threshold: float) -> tuple:
+def _combine(units: list, threshold: float, *, cancelled: Optional[Callable[[], bool]] = None) -> tuple:
     """Agglomerate profiles along their best-scoring pairs; returns ``([(structs, profile, score)], truncated)``.
 
     ``score`` is the lowest :func:`similarity_score` of any two structures of the
@@ -968,7 +1077,11 @@ def _combine(units: list, threshold: float) -> tuple:
     of them score at least ``threshold`` and no place holds two different real
     member names (:func:`_joinable`). Pairs that share a rarely
     used member layout are scored first, so a limit cuts off the least
-    informative pairs.
+    informative pairs. The work is bounded: at most
+    :data:`.limits.MAX_SIMILAR_PAIR_CHECKS` distinct pairs are scored, and the
+    pairs visited plus the member places compared (here and when groups are
+    joined) stay near :data:`.limits.MAX_SIMILAR_WORK`; ``truncated`` is set when
+    either limit stopped the search.
     """
     index: dict[tuple, list[int]] = {}
     for number, unit in enumerate(units):
@@ -978,11 +1091,19 @@ def _combine(units: list, threshold: float) -> tuple:
     checked: set[tuple] = set()
     edges = []
     truncated = False
+    work = 0
+    visits = 0
     for bucket in buckets:
         if len(bucket) < 2:
             continue
         for i, left in enumerate(bucket):
             for right in bucket[i + 1:]:
+                poll_cancelled(cancelled, visits)
+                visits += 1
+                work += 1
+                if work > MAX_SIMILAR_WORK:
+                    truncated = True
+                    break
                 pair = (left, right)
                 if pair in checked:
                     continue
@@ -990,6 +1111,7 @@ def _combine(units: list, threshold: float) -> tuple:
                     truncated = True
                     break
                 checked.add(pair)
+                work += min(len(units[left].places), len(units[right].places))
                 score = _score(units[left], units[right])
                 if score is not None and score >= threshold and score > 0:
                     edges.append((-score, left, right))
@@ -1002,6 +1124,7 @@ def _combine(units: list, threshold: float) -> tuple:
     weakest: list[Optional[float]] = [None] * len(units)
     pair_scores: dict = {}
     """Pairs of single structures already scored by :func:`_joinable` (the profiles outlive the loop)."""
+    budget = [work]
 
     def find(node: int) -> int:
         while parent[node] != node:
@@ -1009,11 +1132,16 @@ def _combine(units: list, threshold: float) -> tuple:
             node = parent[node]
         return node
 
-    for _, left, right in edges:
+    for number, (_, left, right) in enumerate(edges):
+        poll_cancelled(cancelled, number)
         a, b = find(left), find(right)
         if a == b or len(units[a].structs) + len(units[b].structs) > MAX_MERGE_INPUTS:
             continue
-        lowest = _joinable(units[a], units[b], pair_scores, threshold)
+        try:
+            lowest = _joinable(units[a], units[b], pair_scores, threshold, budget)
+        except _OutOfWork:
+            truncated = True
+            break
         if lowest is None:
             continue  # the groups agree as a whole, but two of their structures do not
         if a > b:
@@ -1043,7 +1171,12 @@ def _slots(struct: StructDef, known: dict) -> list:
 
 
 def referenced_duplicates(
-    structs: dict, names: Iterable[str], *, canon: Optional[TypeCanon] = None, limit: int = MAX_MERGE_INPUTS
+    structs: dict,
+    names: Iterable[str],
+    *,
+    canon: Optional[TypeCanon] = None,
+    limit: int = MAX_MERGE_INPUTS,
+    cancelled: Optional[Callable[[], bool]] = None,
 ) -> list:
     """``[(target, [target, other, ...])]``: duplicates that the structures ``names`` refer to.
 
@@ -1054,15 +1187,19 @@ def referenced_duplicates(
     The pairs are followed recursively, so the result also covers what those
     structures refer to. The target of a group is the one the first structure
     refers to (else the one :func:`.merge.choose_struct_name` picks). At most ``limit`` groups are returned; none repeats a name.
+    ``cancelled`` is polled; :class:`.errors.Cancelled` is raised when it returns True.
     """
     if not isinstance(structs, dict):
         raise MergeError("referenced_duplicates needs a mapping of structure names")
     group = [name for name in names if name in structs]
-    classes = duplicate_classes(list(structs.values()), exact=False, canon=canon)
+    classes = duplicate_classes(list(structs.values()), exact=False, canon=canon, cancelled=cancelled)
     claimed = set(group)
     result: list = []
     queue: deque = deque([group])
+    rounds = 0
     while queue and len(result) < limit:
+        poll_cancelled(cancelled, rounds)
+        rounds += 1
         current = queue.popleft()
         parent: dict[str, str] = {}
 

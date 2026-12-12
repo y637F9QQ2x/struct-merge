@@ -1,12 +1,15 @@
-"""Small validation helpers shared by the model classes."""
+"""Small validation helpers shared by the model classes, and cancellation polling."""
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Callable, Optional
 
-from .errors import ModelError
+from .errors import Cancelled, ModelError
 
-__all__ = ["check_bool", "check_int", "check_text"]
+__all__ = ["POLL_INTERVAL", "check_bool", "check_int", "check_text", "poll_cancelled"]
+
+POLL_INTERVAL = 256
+"""Iterations of a long loop between two calls of its ``cancelled`` callback."""
 
 
 def check_int(value: Any, what: str, low: int, high: int) -> int:
@@ -35,3 +38,13 @@ def check_bool(value: Any, what: str) -> bool:
     if not isinstance(value, bool):
         raise ModelError(f"{what} must be a bool, not {type(value).__name__}")
     return value
+
+
+def poll_cancelled(cancelled: Optional[Callable[[], bool]], count: int) -> None:
+    """Raise :class:`.errors.Cancelled` when ``cancelled`` returns True.
+
+    ``count`` numbers the iterations of the caller's loop; the callback is asked
+    only every :data:`POLL_INTERVAL` iterations (on 0, 256, 512, ...).
+    """
+    if cancelled is not None and count % POLL_INTERVAL == 0 and cancelled():
+        raise Cancelled("cancelled")

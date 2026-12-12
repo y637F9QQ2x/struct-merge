@@ -349,3 +349,111 @@ def test_plan_objects():
     plan = RewritePlan("T", [("x", "T")], [site], ["x"], [])
     assert plan.mapping == {"x": "T"} and plan.resized == [site] and plan.sites_of(SITE_MEMBER) == []
     assert references(TypeExpr.named("x"))[0].by_value
+
+
+# ------------------------------------------------ layout problems at scale
+
+
+def _old_member_problem(site, named, index, lookup=None):
+    """The former linear scan over every field of the owner, kept as an oracle."""
+    from struct_merge.core import rewriter
+    from struct_merge.core.typeexpr import KIND_STRUCT
+
+    if not site.by_value or site.size_delta <= 0:
+        return site
+    fields = named.definition.fields
+    item = fields[index]
+    width = item.type.width
+    if not width:
+        return site
+    start = item.offset + width
+    end = start + site.size_delta
+    if named.definition.kind == KIND_STRUCT:
+        for other_index, other in enumerate(fields):
+            if other_index == index or not other.type.width:
+                continue
+            if other.offset < end and start < other.offset + other.type.width:
+                what = "the base structure" if other.base else f"{other.name or '(unnamed)'}"
+                return rewriter._with_problem(site, f"would grow into {what} at {other.offset:#x} of {named.name}")
+    container = named.width or named.definition.width
+    if container and end > container:
+        return rewriter._with_problem(site, f"would grow past the end of {named.name} ({container:#x} bytes)")
+    return site
+
+
+def test_layout_problems_match_the_linear_scan(monkeypatch):
+    import random
+
+    from struct_merge.core import rewriter
+
+    rng = random.Random(42)
+    mapping, old_widths, new_widths = {"Small": "Big"}, {"Small": 8}, {"Small": 24}
+    grown_into = 0
+    for _ in range(1500):
+        fields = []
+        for i in range(rng.randrange(1, 14)):
+            offset = rng.randrange(0, 80)
+            roll = rng.random()
+            if roll < 0.35:
+                field_type = TypeExpr.named("Small", "struct", rng.choice([8, 8, 0]))  # 0: old size unknown
+            elif roll < 0.45:
+                field_type = TypeExpr.array(TypeExpr.named("Small", "struct", 8), rng.randrange(1, 3))
+            elif roll < 0.6:
+                offset -= offset % 4
+                field_type = TypeExpr.leaf("uint32_t", 4)  # bit field storage: several fields share it
+            elif roll < 0.7:
+                field_type = TypeExpr.leaf("char[0x0]", 0)
+            else:
+                field_type = TypeExpr.leaf("int32_t", rng.choice([1, 2, 4, 8, 16]))
+            fields.append(Field("" if rng.random() < 0.1 else f"f{i}", offset, field_type, "", rng.random() < 0.1))
+        width = rng.choice([0, 64, 96, 200])
+        union = rng.random() < 0.1
+        definition = TypeExpr.union(fields, width) if union else TypeExpr.struct(fields, width)
+        owner = NamedType("Owner", "union" if union else "struct", definition, rng.choice([0, width]))
+        sites: list = []
+        rewriter._named_sites(owner, mapping, old_widths, new_widths, sites)
+        monkeypatch.setattr(rewriter, "_member_problem", _old_member_problem)
+        expected: list = []
+        rewriter._named_sites(owner, mapping, old_widths, new_widths, expected)
+        monkeypatch.undo()
+        assert sites == expected
+        grown_into += sum(1 for site in sites if "would grow into" in site.problem)
+    assert grown_into > 200
+
+
+def test_many_grown_members_are_planned_quickly():
+    import time
+
+    count = 16000
+    fields = [Field(f"f{i}", 8 * i, TypeExpr.named("Small", "struct", 8)) for i in range(count)]
+    graph = TypeGraph([
+        struct_type("Small", 8, Field("a", 0, INT)),
+        struct_type("Big", 16, Field("a", 0, INT)),
+        NamedType("Owner", "struct", TypeExpr.struct(fields, 8 * count), 8 * count),
+    ])
+    merged = s("Big", 16, m(0, "a", "int32_t", 4), m(8, "b", "int64_t", 8))
+    start = time.perf_counter()
+    plan = build_rewrite_plan(merged, ["Big", "Small"], graph)
+    assert time.perf_counter() - start < 30  # the former scan compared every member with every other one
+    problems = {site.location: site.problem for site in plan.sites}
+    assert len(problems) == count
+    assert problems["f0 @ 0x0"] == "would grow into f1 at 0x8 of Owner"
+    assert problems[f"f{count - 1} @ {8 * (count - 1):#x}"] == f"would grow past the end of Owner ({8 * count:#x} bytes)"
+
+
+def test_planning_can_be_cancelled():
+    from struct_merge.core.errors import Cancelled
+
+    with pytest.raises(Cancelled):
+        build_rewrite_plan(merged_node(), ["Node", "struct_2"], mock_graph(), mock_usages(), cancelled=lambda: True)
+    asked = []
+
+    def after_the_types() -> bool:  # the type list is polled once (8 types), then the usages
+        asked.append(True)
+        return len(asked) > 1
+
+    with pytest.raises(Cancelled):
+        build_rewrite_plan(merged_node(), ["Node", "struct_2"], mock_graph(), mock_usages(), cancelled=after_the_types)
+    assert len(asked) == 2
+    plan = build_rewrite_plan(merged_node(), ["Node", "struct_2"], mock_graph(), mock_usages(), cancelled=lambda: False)
+    assert plan == build_rewrite_plan(merged_node(), ["Node", "struct_2"], mock_graph(), mock_usages())

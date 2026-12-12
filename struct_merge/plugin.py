@@ -16,12 +16,14 @@ import binaryninja as bn
 from . import bn_adapter as adapter
 from .core.canon import TypeCanon
 from .core.compare import compare_structs, referenced_duplicates, scan_duplicates
+from .core.errors import Cancelled as CoreCancelled
 from .core.errors import StructMergeError
 from .core.history import append_record
 from .core.limits import MAX_MERGE_INPUTS, MAX_MERGE_UNITS
 from .core.merge import CHOICE_VARIANT, MergePolicy, choose_struct_name, merge_structs
 from .core.models import split_conflicts
 from .core.report import (
+    INVISIBLE_CHARACTERS,
     Document,
     compare_report,
     conflict_summary,
@@ -180,14 +182,24 @@ def _message(title: str, text: str, *, error: bool = False) -> None:
         bn.show_message_box(f"{TITLE}: {title}", text, bn.MessageBoxButtonSet.OKButtonSet, icon)
 
 
-def _show(doc: Document, bv: Any = None) -> None:
-    """Show ``doc`` in the report view; with ``bv`` its address links can be followed."""
-    title = f"{TITLE}: {doc.title}"
+def _render(doc: Document) -> tuple:
+    """``(title, Markdown, plain text)`` of ``doc``; built in the background, shown by :func:`_show_rendered`."""
+    return f"{TITLE}: {doc.title}", doc.markdown(), doc.text()
+
+
+def _show_rendered(rendered: tuple, bv: Any = None) -> None:
+    """Show a rendered report in the report view; with ``bv`` its address links can be followed."""
+    title, markdown, text = rendered
     show = getattr(bv, "show_markdown_report", None) if bv is not None else None
     if callable(show):
-        show(title, doc.markdown(), doc.text())
+        show(title, markdown, text)
     else:
-        bn.show_markdown_report(title, doc.markdown(), doc.text())
+        bn.show_markdown_report(title, markdown, text)
+
+
+def _show(doc: Document, bv: Any = None) -> None:
+    """Show ``doc`` in the report view; with ``bv`` its address links can be followed."""
+    _show_rendered(_render(doc), bv)
 
 
 def _plural(count: int, word: str, suffix: str = "s") -> str:
@@ -217,7 +229,9 @@ def _default_policy() -> MergePolicy:
 
 
 def _label(text: str) -> str:
-    # Choice dialogs encode their entries with the 'charmap' codec (Latin-1).
+    # Choice dialogs encode their entries with the 'charmap' codec (Latin-1). C1 controls and
+    # bidirectional formatting characters (from names in the binary) are dropped first.
+    text = text.translate(INVISIBLE_CHARACTERS)
     text = text if len(text) <= 200 else text[:197] + "..."
     return text.encode("latin-1", errors="replace").decode("latin-1")
 
@@ -317,7 +331,8 @@ class _Job(bn.BackgroundTaskThread):
     def run(self) -> None:
         try:
             self.work(self)
-        except (_Cancelled, adapter.Cancelled):
+        except (_Cancelled, adapter.Cancelled, CoreCancelled):
+            # A dismissed dialog or a cancelled task: logged, never shown as an error.
             adapter.log_info(f"{self.title}: cancelled")
         except StructMergeError as exc:
             self.error = str(exc)
@@ -366,8 +381,10 @@ class _Job(bn.BackgroundTaskThread):
             adapter.log_error(text)
 
 
-def _start(bv: Any, title: str, work: Callable[[_Job], None]) -> _Job:
-    lock = adapter.session_lock(bv)
+def _start(bv: Any, title: str, work: Callable[[_Job], None], lock: Optional[threading.Lock] = None) -> _Job:
+    """Run ``work`` in a background job that holds ``lock`` (default: the view's lock) while it runs."""
+    if lock is None:
+        lock = adapter.session_lock(bv)
     if not lock.acquire(blocking=False):
         raise _Busy()
     job: Optional[_Job] = None
@@ -446,12 +463,19 @@ class _Outcome:
 
 
 _PREVIEWS: dict = {}
+"""``{session key: _Request}`` of the last preview per open file, oldest first."""
 _PREVIEWS_GUARD = threading.Lock()
+_MAX_PREVIEWS = 8
+"""Previews kept at once; the oldest is dropped first (files closed meanwhile never collect theirs)."""
 
 
 def _store_preview(bv: Any, request: _Request) -> None:
     with _PREVIEWS_GUARD:
-        _PREVIEWS[adapter.session_key(bv)] = request
+        key = adapter.session_key(bv)
+        _PREVIEWS.pop(key, None)
+        _PREVIEWS[key] = request
+        while len(_PREVIEWS) > _MAX_PREVIEWS:
+            _PREVIEWS.pop(next(iter(_PREVIEWS)))
 
 
 def _take_preview(bv: Any) -> Optional[_Request]:
@@ -532,7 +556,9 @@ def _prepare(job: _Job, bv: Any, request: _Request, previous: Optional[_Outcome]
     canon = TypeCanon(snapshot.graph)
     cascade = []
     if request.cascade is not False:
-        cascade = referenced_duplicates(snapshot.structs, names, canon=canon, limit=MAX_MERGE_UNITS - 1)
+        job.step("finding referenced duplicates")
+        cascade = referenced_duplicates(snapshot.structs, names, canon=canon, limit=MAX_MERGE_UNITS - 1,
+                                        cancelled=job.is_cancelled)
     if cascade and request.cascade is None:
         listing = "\n".join(f"  {', '.join(unit[1:])} into {target}" for target, unit in cascade[:10])
         more = f"\n  ... and {len(cascade) - 10} more" if len(cascade) > 10 else ""
@@ -573,9 +599,11 @@ def _prepare(job: _Job, bv: Any, request: _Request, previous: Optional[_Outcome]
             cancelled=job.is_cancelled,
         )
     primary = units[0]
+    job.step("planning the rewrite")
     plan = build_rewrite_plan(
         primary.merged, primary.names, snapshot.graph, scan.usages, incomplete=snapshot.incomplete,
         extra=[(unit.merged, unit.names) for unit in units[1:]], kept_usages=scan.kept_usages,
+        cancelled=job.is_cancelled,
     )
     warnings = list(plan.warnings)
     if scan.warnings:
@@ -703,7 +731,8 @@ def _run_merge(job: _Job, bv: Any, request: _Request, mode: str = "merge") -> No
     outcome = _prepare(job, bv, request)
     if mode == "preview":
         _store_preview(bv, request)
-        job.on_main(lambda: _show(outcome.doc, bv))
+        preview = _render(outcome.doc)
+        job.on_main(lambda: _show_rendered(preview, bv))
         job.notify(
             f"The preview of merging {', '.join(request.names[1:])} into {request.target} is open. Nothing was "
             "changed; run Apply Previewed Merge to apply it."
@@ -713,7 +742,8 @@ def _run_merge(job: _Job, bv: Any, request: _Request, mode: str = "merge") -> No
     if not confirm:
         if outcome.plan.problems:
             _store_preview(bv, request)
-            job.on_main(lambda: _show(outcome.doc, bv))
+            problems = _render(outcome.doc)
+            job.on_main(lambda: _show_rendered(problems, bv))
             raise _UserError(
                 f"The merge was not applied: {_plural(len(outcome.plan.problems), 'place')} would overlap "
                 "neighbouring members or variables (see Layout problems in the preview). Check them, then run "
@@ -721,7 +751,8 @@ def _run_merge(job: _Job, bv: Any, request: _Request, mode: str = "merge") -> No
             )
         _apply(job, bv, outcome, request)
         return
-    job.on_main(lambda: _show(outcome.doc, bv))
+    preview = _render(outcome.doc)
+    job.on_main(lambda: _show_rendered(preview, bv))
     if outcome.choices and not request.decisions:
         count = len(outcome.choices)
         prompt = f"{_plural(count, 'conflict')} can be resolved in more than one way."
@@ -729,7 +760,8 @@ def _run_merge(job: _Job, bv: Any, request: _Request, mode: str = "merge") -> No
         if job.on_main(lambda: _ask_choice(prompt, f"{TITLE}: Merge", options)) == 1:
             job.on_main(lambda: _resolve_individually(outcome, request))
             outcome = _prepare(job, bv, request, outcome)
-            job.on_main(lambda: _show(outcome.doc, bv))
+            resolved = _render(outcome.doc)
+            job.on_main(lambda: _show_rendered(resolved, bv))
     question = _confirmation_text(outcome)
     if not job.on_main(lambda: _confirm(f"{TITLE}: Merge", question)):
         _store_preview(bv, request)
@@ -756,8 +788,8 @@ def _apply(job: _Job, bv: Any, outcome: _Outcome, request: _Request) -> None:
     )
     _drop_preview(bv)
     _record(bv, outcome, result)
-    doc = _merge_doc(outcome, result)
-    job.on_main(lambda: _show(doc, bv))
+    rendered = _render(_merge_doc(outcome, result))
+    job.on_main(lambda: _show_rendered(rendered, bv))
     job.notify(_summary(outcome, result))
 
 
@@ -792,6 +824,9 @@ def _summary(outcome: _Outcome, result: Any) -> str:
 def _record(bv: Any, outcome: _Outcome, result: Any) -> None:
     try:
         records, problem = adapter.load_history(bv)
+        if records is None:  # written by a newer version: left unchanged, this merge is not recorded
+            adapter.log_warn(problem)
+            return
         if problem:
             adapter.log_warn(problem)
         time = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
@@ -830,11 +865,17 @@ def _pick_by_pattern(remaining: list, title: str, room: int) -> list:
     return matches[:room]
 
 
-def _choose_merge(bv: Any, title: str, target_name: Optional[str] = None) -> _Request:
-    """Ask for the structure to keep and the structures to merge into it."""
-    infos, _ = adapter.list_structures(bv)
+def _list_structures(job: _Job, bv: Any, what: str) -> tuple:
+    """``(infos, qualified names)`` of the view's structures, read in the background job."""
+    infos, qualified = adapter.list_structures(bv, progress=job.reporter("listing structures"),
+                                               cancelled=job.is_cancelled)
     if len(infos) < 2:
-        raise _UserError("This view needs at least two structures or unions to merge")
+        raise _UserError(f"This view needs at least two structures or unions to {what}")
+    return infos, qualified
+
+
+def _choose_from(infos: list, title: str, target_name: Optional[str] = None) -> _Request:
+    """Ask for the structure to keep and the structures to merge into it (dialogs: main thread)."""
     if target_name is None:
         target = infos[_ask_large_choice("Structure to keep (the others are merged into it)", title,
                                          [_struct_label(info) for info in infos])]
@@ -889,10 +930,12 @@ def _scan(job: _Job, bv: Any) -> tuple:
     )
     for warning in warnings[:50]:
         adapter.log_warn(f"skipped {warning}")
+    graph = adapter.read_type_graph(bv, progress=job.reporter("reading types"), cancelled=job.is_cancelled)
     job.step("comparing structures")
-    canon = TypeCanon(adapter.read_type_graph(bv))
+    canon = TypeCanon(graph)
     similar, threshold = _scan_settings()
-    return scan_duplicates(structs, canon=canon, similar=similar, threshold=threshold), structs, warnings
+    scan = scan_duplicates(structs, canon=canon, similar=similar, threshold=threshold, cancelled=job.is_cancelled)
+    return scan, structs, warnings
 
 
 @_command("Find Duplicate Structures")
@@ -903,15 +946,14 @@ def find_duplicates(bv: Any) -> None:
         if warnings:
             doc.paragraph(f"{_plural(len(warnings), 'structure')} could not be read and {'was' if len(warnings) == 1 else 'were'} "
                           "skipped (see the log).")
-        job.on_main(lambda: _show(doc, bv))
+        rendered = _render(doc)
+        job.on_main(lambda: _show_rendered(rendered, bv))
 
     _start(bv, "Find Duplicate Structures", work)
 
 
-def _compare(bv: Any, title: str, first_name: Optional[str] = None) -> None:
-    infos, qualified = adapter.list_structures(bv)
-    if len(infos) < 2:
-        raise _UserError("This view needs at least two structures or unions to compare")
+def _choose_pair(infos: list, title: str, first_name: Optional[str] = None) -> tuple:
+    """Ask for the two structures to compare (dialogs: main thread)."""
     if first_name is None:
         first = infos[_ask_large_choice("First structure", title, [_struct_label(info) for info in infos])]
     else:
@@ -921,15 +963,33 @@ def _compare(bv: Any, title: str, first_name: Optional[str] = None) -> None:
     rest = [info for info in infos if info.name != first.name]
     rest.sort(key=lambda info: (info.size != first.size, info.name.casefold(), info.name))
     second = rest[_ask_large_choice(f"Compare {first.name} with", title, [_struct_label(i) for i in rest])]
+    return first, second
 
+
+def _compare(bv: Any, title: str, first_name: Optional[str] = None) -> None:
     def work(job: _Job) -> None:
+        infos, qualified = _list_structures(job, bv, "compare")
+        first, second = job.on_main(lambda: _choose_pair(infos, title, first_name))
+        job.step("reading structures")
         structs = adapter.read_structures(bv, [first.name, second.name], qualified)
-        canon = TypeCanon(adapter.read_type_graph(bv))
+        graph = adapter.read_type_graph(bv, progress=job.reporter("reading types"), cancelled=job.is_cancelled)
         a, b = structs[first.name], structs[second.name]
-        doc = compare_report(a, b, compare_structs(a, b, canon))
-        job.on_main(lambda: _show(doc, bv))
+        job.step("comparing structures")
+        rendered = _render(compare_report(a, b, compare_structs(a, b, TypeCanon(graph))))
+        job.on_main(lambda: _show_rendered(rendered, bv))
 
     _start(bv, "Compare Structures", work)
+
+
+def _merge(bv: Any, job_title: str, title: str, mode: str = "merge", target_name: Optional[str] = None) -> None:
+    """List the structures and ask what to merge in a background job, then run the merge there."""
+
+    def work(job: _Job) -> None:
+        infos, _ = _list_structures(job, bv, "merge")
+        request = job.on_main(lambda: _choose_from(infos, title, target_name))
+        _run_merge(job, bv, request, mode)
+
+    _start(bv, job_title, work)
 
 
 @_command("Compare Structures")
@@ -939,14 +999,12 @@ def compare_structures(bv: Any) -> None:
 
 @_command("Merge Structures")
 def merge_structures(bv: Any) -> None:
-    request = _choose_merge(bv, f"{TITLE}: Merge")
-    _start(bv, "Merge Structures", lambda job: _run_merge(job, bv, request))
+    _merge(bv, "Merge Structures", f"{TITLE}: Merge")
 
 
 @_command("Preview Merge")
 def preview_merge(bv: Any) -> None:
-    request = _choose_merge(bv, f"{TITLE}: Preview Merge")
-    _start(bv, "Preview Merge", lambda job: _run_merge(job, bv, request, "preview"))
+    _merge(bv, "Preview Merge", f"{TITLE}: Preview Merge", "preview")
 
 
 @_command("Apply Previewed Merge")
@@ -1048,11 +1106,16 @@ def merge_duplicate_group(bv: Any) -> None:
 
 @_command("Show Merge History")
 def show_history(bv: Any) -> None:
-    records, problem = adapter.load_history(bv)
-    doc = history_report(records)
-    if problem:
-        doc.paragraph(_sentence(problem))
-    _show(doc, bv)
+    def work(job: _Job) -> None:
+        records, problem = adapter.load_history(bv)
+        doc = history_report(records or [])
+        if problem:
+            doc.paragraph(_sentence(problem))
+        rendered = _render(doc)
+        job.on_main(lambda: _show_rendered(rendered, bv))
+
+    # Reading the history changes nothing, so it does not wait for (or block) a running merge.
+    _start(bv, "Show Merge History", work, threading.Lock())
 
 
 # ---------------------------------------------------------- context commands
@@ -1093,8 +1156,7 @@ def _merge_here(bv: Any, types: list) -> None:
     name = _here(bv, types)
     if name is None:
         raise _UserError("There is no structure at the cursor")
-    request = _choose_merge(bv, f"{TITLE}: Merge Into {name}", name)
-    _start(bv, "Merge Structures", lambda job: _run_merge(job, bv, request))
+    _merge(bv, "Merge Structures", f"{TITLE}: Merge Into {name}", target_name=name)
 
 
 def _compare_here(bv: Any, types: list) -> None:
@@ -1176,7 +1238,8 @@ def _register_settings() -> None:
     settings = bn.Settings()
     settings.register_group(SETTINGS_GROUP, TITLE)
     for key, properties in SETTINGS:
-        if not settings.register_setting(key, json.dumps(properties)):
+        # Binary Ninja returns False for a key that is registered already (the plugin loaded twice).
+        if not settings.register_setting(key, json.dumps(properties)) and not settings.contains(key):
             adapter.log_warn(f"could not register setting {key}")
 
 

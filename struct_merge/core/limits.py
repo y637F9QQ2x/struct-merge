@@ -81,6 +81,9 @@ MAX_CHOICE_LABEL = 200
 MAX_SIMILAR_PAIR_CHECKS = 200000
 """Pairs of structures compared by one search for similar structures before it stops."""
 
+MAX_SIMILAR_WORK = 4_000_000
+"""Member places compared (plus pairs visited) by one search for similar structures before it stops."""
+
 MAX_MERGE_UNITS = 64
 """Structures merged together in one operation (the chosen one plus referenced duplicates)."""
 

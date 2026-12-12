@@ -23,6 +23,7 @@ from .naming import is_auto_member_name, is_auto_struct_name, struct_name_stem
 from .rewriter import SITE_KINDS, ApplyResult, RewritePlan
 
 __all__ = [
+    "INVISIBLE_CHARACTERS",
     "Document",
     "Link",
     "SITE_TITLES",
@@ -94,6 +95,13 @@ _SIMILAR_CAUTION = (
 # at the start of a line and are escaped there.
 _MD_SPECIAL = frozenset("\\`*_[]|~")
 
+INVISIBLE_CHARACTERS = MappingProxyType(dict.fromkeys(
+    [*range(0x80, 0xA0), 0x061C, 0x200E, 0x200F, *range(0x202A, 0x202F), *range(0x2066, 0x206A)]
+))
+"""``str.translate`` table that drops C1 controls and bidirectional formatting characters.
+
+Names come from the binary; such characters could reorder what a report row shows."""
+
 
 @dataclass(frozen=True)
 class Link:
@@ -110,7 +118,7 @@ class Link:
 
 
 def _clip(text: str, limit: int = MAX_CELL) -> str:
-    text = " ".join(str(text).split())
+    text = " ".join(str(text).translate(INVISIBLE_CHARACTERS).split())
     if len(text) > limit:
         return text[: limit - 3] + "..."
     return text

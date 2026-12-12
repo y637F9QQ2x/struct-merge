@@ -5,8 +5,15 @@ import json
 import pytest
 
 from struct_merge.core import history as history_module
-from struct_merge.core.errors import ModelError, ParseError
-from struct_merge.core.history import HISTORY_VERSION, MergeRecord, append_record, dumps_history, loads_history
+from struct_merge.core.errors import ModelError, NewerHistoryError, ParseError
+from struct_merge.core.history import (
+    HISTORY_VERSION,
+    MergeRecord,
+    append_record,
+    combine_records,
+    dumps_history,
+    loads_history,
+)
 from struct_merge.core.limits import MAX_HISTORY_RECORDS, MAX_HISTORY_TEXT
 
 
@@ -179,6 +186,63 @@ def test_version_2_histories_are_read_without_reconciled_counts():
         loads_history(v2.replace('"version":2', '"version":3'))  # v3 records need it
 
 
+def test_a_history_from_a_newer_version_is_recognized():
+    with pytest.raises(NewerHistoryError, match="newer version of Struct Merge") as raised:
+        loads_history('{"version":4,"records":[]}')
+    assert isinstance(raised.value, ParseError)  # callers that only know ParseError still catch it
+    with pytest.raises(NewerHistoryError):
+        loads_history('{"version":%d,"records":[{"unknown":"layout"}]}' % (HISTORY_VERSION + 7))
+    for version in (0, -1):
+        with pytest.raises(ParseError) as old:
+            loads_history('{"version":%d,"records":[]}' % version)
+        assert not isinstance(old.value, NewerHistoryError)
+
+
+def _named_record(index: int, names: int, length: int = 120) -> MergeRecord:
+    sources = [f"s{index}_{i}_".ljust(length, "x") for i in range(names)]
+    return record(target=f"T{index}", sources=sources, removed=sources, size=index)
+
+
+def _stored_length(records: list) -> int:
+    items = [item.to_dict() for item in records]
+    return len(json.dumps({"version": HISTORY_VERSION, "records": items}, sort_keys=True, separators=(",", ":"),
+                          ensure_ascii=True))
+
+
+def test_a_long_history_keeps_recording_at_the_size_limit():
+    # About 420 records of 40 long names each fill the 4 MiB the history may take.
+    records = [_named_record(i, 40) for i in range(400)]
+    assert len(dumps_history(records)) < MAX_HISTORY_TEXT
+    for index in range(400, 440):
+        newest = _named_record(index, 40)
+        records = append_record(records, newest)
+        text = dumps_history(records)  # never "too large to store"
+        assert len(text) <= MAX_HISTORY_TEXT and records[-1] == newest
+    assert records[0].target != "T0" and len(records) < 440  # the oldest were dropped
+    assert [r.size for r in records] == list(range(440 - len(records), 440))
+
+
+def test_history_trimming_cuts_exactly_at_the_limit(monkeypatch):
+    monkeypatch.setattr(history_module, "MAX_HISTORY_TEXT", 20000)
+    records: list = []
+    every = [_named_record(index, 5) for index in range(900)]
+    position = {id(item): index for index, item in enumerate(every)}
+    for newest in every:
+        records = append_record(records, newest)
+        text = dumps_history(records)
+        assert len(text) == _stored_length(records) <= 20000 and records[-1] is newest
+        first = position[id(records[0])]
+        assert records == every[first:position[id(newest)] + 1]  # the newest ones, in order
+        if first:  # one more of the older records would not have fit
+            assert _stored_length([every[first - 1]] + records) > 20000
+    assert 1 < len(records) < 900
+    # The newest record is kept even when it alone is too large; storing it then fails, nothing else.
+    monkeypatch.setattr(history_module, "MAX_HISTORY_TEXT", 50)
+    assert append_record(every[:3], every[3]) == [every[3]]
+    with pytest.raises(ModelError, match="too large"):
+        dumps_history([every[3]])
+
+
 def test_reconciled_counts_round_trip():
     stored = record(conflicts=0, reconciled=4)
     text = dumps_history([stored])
@@ -186,3 +250,28 @@ def test_reconciled_counts_round_trip():
     assert loads_history(text) == [stored]
     with pytest.raises(ParseError, match="invalid history record"):
         loads_history(text.replace('"reconciled":4', '"reconciled":-4'))
+
+
+def test_combine_records_keeps_every_record_once():
+    a, b, c = record(size=1), record(size=2), record(size=3)
+    assert combine_records([a, b], []) == [a, b] and combine_records([], [a, b]) == [a, b]
+    # Records the current history already holds are not added again; the others follow it.
+    assert combine_records([a, b], [b, c, a]) == [a, b, c]
+    # Two equal records of one history are both kept (one merge may be done twice).
+    assert combine_records([a, a], [c, c]) == [a, a, c, c]
+    assert combine_records([record(time="2026-01-01T00:00:00+00:00")], [a]) == [
+        record(time="2026-01-01T00:00:00+00:00"),
+        a,
+    ]
+    with pytest.raises(ModelError):
+        combine_records([a], ["x"])  # type: ignore[list-item]
+    with pytest.raises(ModelError):
+        combine_records(["x"], [])  # type: ignore[list-item]
+
+
+def test_combine_records_keeps_the_newest_records():
+    current = [record(size=i) for i in range(MAX_HISTORY_RECORDS)]
+    earlier = [record(size=MAX_HISTORY_RECORDS + i) for i in range(5)]
+    combined = combine_records(current, earlier)
+    assert len(combined) == MAX_HISTORY_RECORDS and combined[-5:] == earlier and combined[0] == current[5]
+    assert dumps_history(combined)  # still storable

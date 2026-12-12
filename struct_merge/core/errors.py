@@ -7,7 +7,15 @@ never a bare ``IndexError``, ``KeyError``, ``TypeError``, ``RecursionError`` or
 
 from __future__ import annotations
 
-__all__ = ["MergeError", "ModelError", "ParseError", "RewriteError", "StructMergeError"]
+__all__ = [
+    "Cancelled",
+    "MergeError",
+    "ModelError",
+    "NewerHistoryError",
+    "ParseError",
+    "RewriteError",
+    "StructMergeError",
+]
 
 
 class StructMergeError(Exception):
@@ -20,6 +28,14 @@ class ModelError(StructMergeError, ValueError):
 
 class ParseError(StructMergeError, ValueError):
     """Serialized data (the stored merge history) is malformed."""
+
+
+class NewerHistoryError(ParseError):
+    """The stored merge history was written by a newer version (it is valid, but cannot be read here)."""
+
+
+class Cancelled(StructMergeError):
+    """The caller's ``cancelled`` callback asked a long operation to stop."""
 
 
 class MergeError(StructMergeError):

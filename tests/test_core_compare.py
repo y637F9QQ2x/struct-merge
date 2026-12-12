@@ -1,12 +1,25 @@
 from __future__ import annotations
 
+import random
+import time
+
 import pytest
 
-from _builders import m, s
+from _builders import m, random_struct, s
 from struct_merge.core import compare as compare_module
-from struct_merge.core.compare import CompareResult, compare_structs, find_duplicate_groups, layout_signature
-from struct_merge.core.errors import MergeError
-from struct_merge.core.models import CONFLICT_LAYOUT, CONFLICT_NAME, CONFLICT_TYPE, Member, StructDef
+from struct_merge.core.canon import TypeCanon, alias_member, identity_key, layout_key
+from struct_merge.core.compare import (
+    GROUP_LAYOUT,
+    CompareResult,
+    compare_structs,
+    duplicate_classes,
+    find_duplicate_groups,
+    layout_signature,
+    referenced_duplicates,
+    scan_duplicates,
+)
+from struct_merge.core.errors import Cancelled, MergeError
+from struct_merge.core.models import CONFLICT_LAYOUT, CONFLICT_NAME, CONFLICT_TYPE, BaseRef, Member, StructDef
 from struct_merge.core.typeexpr import TypeExpr
 
 
@@ -144,3 +157,154 @@ def test_find_duplicate_groups_scan_limit(monkeypatch):
     monkeypatch.setattr(compare_module, "MAX_SCAN_STRUCTS", 2)
     with pytest.raises(MergeError, match="more than"):
         find_duplicate_groups([StructDef(f"S{i}", 0, []) for i in range(3)])
+
+
+# ------------------------------------------------- duplicate class refinement
+
+
+def _old_duplicate_classes(structs, *, exact=True, canon=None) -> dict:
+    """The former implementation (refine every class until nothing changes), kept as an oracle."""
+    items = [x for x in structs if x.name]
+    canon = canon or TypeCanon()
+    names = {x.name for x in items}
+    initial: dict = {}
+    references: dict = {}
+    for struct in items:
+        if struct.name in initial:
+            continue
+        members = sorted(struct.data_members, key=lambda y: (layout_key(y), y.name))
+        if exact:
+            keys = []
+            for member in members:
+                mapping = {name: compare_module._REF for name in compare_module._member_refs(member, names)}
+                mapping[struct.name] = compare_module._SELF
+                keys.append(identity_key(alias_member(member, mapping), canon))
+            bases = tuple(sorted((b.offset, b.width) for b in struct.bases))
+            initial[struct.name] = (struct.size, struct.is_union, tuple(keys), bases)
+        else:
+            initial[struct.name] = layout_signature(struct)
+        references[struct.name] = tuple(compare_module._member_refs(y, names) for y in members) + (
+            tuple(b.name for b in sorted(struct.bases, key=lambda b: b.offset) if b.name in names),
+        )
+    classes = compare_module._number(initial)
+    while True:
+        refined = {
+            name: (classes[name], tuple(tuple(classes[r] for r in refs) for refs in references[name]))
+            for name in classes
+        }
+        renumbered = compare_module._number(refined)
+        if len(set(renumbered.values())) == len(set(classes.values())):
+            return renumbered
+        classes = renumbered
+
+
+def _pointer(offset: int, name: str, target: str) -> Member:
+    return Member(offset, name, f"struct {target}*", 8, type_expr=TypeExpr.pointer(TypeExpr.named(target, "struct")))
+
+
+def _random_family(rng: random.Random) -> list:
+    """Structures made from a few templates whose pointers lead to random names of the set.
+
+    Many share a layout and differ only in where their references lead (cycles, self
+    references, references to missing names), names repeat, and some have base structures.
+    """
+    pool = [f"struct_{i}" for i in range(rng.randrange(1, 16))]
+    templates = []
+    for _ in range(rng.randrange(1, 4)):
+        count = rng.randrange(1, 4)
+        members = [Member(8 * i, rng.choice(["next", "data", f"field_{8 * i:x}"]), "", 8) for i in range(count)]
+        kinds = [rng.choice(["ptr", "ptr", "int64_t", "double"]) for _ in members]
+        templates.append((members, kinds, 8 * count + rng.choice([0, 8])))
+    structs = []
+    for _ in range(rng.randrange(0, 20)):
+        members, kinds, size = rng.choice(templates)
+        name = rng.choice(pool + [""])
+        built = []
+        for member, kind in zip(members, kinds):
+            if kind == "ptr":
+                built.append(_pointer(member.offset, member.name, rng.choice(pool + ["Missing"])))
+            else:
+                built.append(Member(member.offset, member.name, kind, 8))
+        bases = ()
+        if rng.random() < 0.2:
+            bases = (BaseRef(rng.choice(pool), 0, rng.choice([0, 8])),)
+        structs.append(StructDef(name, size, built, False, bases))
+    if rng.random() < 0.3:
+        structs.append(random_struct(rng, rng.choice(pool), self_names=pool))
+    return structs
+
+
+def test_refinement_equals_the_fixpoint_iteration():
+    rng = random.Random(42)
+    canon = TypeCanon()
+    for _ in range(600):
+        structs = _random_family(rng)
+        for exact in (True, False):
+            assert duplicate_classes(structs, exact=exact, canon=canon) == _old_duplicate_classes(
+                structs, exact=exact, canon=canon
+            )
+
+
+def _chain(count: int, *, ring: bool = False) -> list:
+    """``S_0 -> S_1 -> ...``; the last one differs (a chain) or points back to ``S_0`` (a ring, where
+    ``S_0`` has a differing member)."""
+    structs = []
+    for index in range(count):
+        target = f"S_{(index + 1) % count}"
+        members = [_pointer(0, "next", target), m(8, "v", "int32_t", 4)]
+        if not ring and index == count - 1:
+            members = [m(0, "next", "int64_t", 8), m(8, "v", "int32_t", 4)]
+        if ring and index == 0:
+            members = [_pointer(0, "next", target), m(8, "w", "int32_t", 4)]
+        structs.append(StructDef(f"S_{index}", 16, members))
+    return structs
+
+
+def test_long_reference_chains_are_refined_quickly():
+    small = _chain(200)
+    assert duplicate_classes(small) == _old_duplicate_classes(small)
+    chain = _chain(5000)
+    start = time.perf_counter()
+    classes = duplicate_classes(chain)
+    assert time.perf_counter() - start < 30  # the old refinement needed one pass of every structure per link
+    assert sorted(classes.values()) == list(range(5000))  # every link differs: S_i is i links from the end
+    assert duplicate_classes(chain, exact=False) == classes
+    scan = scan_duplicates(chain)
+    assert [(group.kind, len(group.names), group.identical) for group in scan.groups] == [(GROUP_LAYOUT, 5000, ())]
+    assert scan.scanned == 5000 and not scan.truncated
+
+
+def test_rings_are_refined_quickly():
+    ring = _chain(2000, ring=True)
+    start = time.perf_counter()
+    classes = duplicate_classes(ring)
+    assert time.perf_counter() - start < 30
+    assert len(set(classes.values())) == 2000
+    assert duplicate_classes(_chain(300, ring=True)) == _old_duplicate_classes(_chain(300, ring=True))
+    uniform = [StructDef(f"S_{i}", 16, [_pointer(0, "next", f"S_{(i + 1) % 500}"), m(8, "v", "int32_t", 4)])
+               for i in range(500)]
+    assert set(duplicate_classes(uniform).values()) == {0}  # every structure of a uniform ring is alike
+
+
+def _cancel_after(calls: int):
+    count = [0]
+
+    def cancelled() -> bool:
+        count[0] += 1
+        return count[0] > calls
+
+    return cancelled
+
+
+def test_long_refinements_can_be_cancelled():
+    chain = _chain(5000)
+    # 20 polls while the structures are read, 20 in the first round, then one every 128 rounds:
+    # the 61st poll comes about halfway through the 5000 rounds.
+    with pytest.raises(Cancelled):
+        duplicate_classes(chain, cancelled=_cancel_after(60))
+    with pytest.raises(Cancelled):
+        scan_duplicates(chain, cancelled=_cancel_after(60))
+    structs = {x.name: x for x in _chain(50)}
+    with pytest.raises(Cancelled):
+        referenced_duplicates(structs, ["S_0", "S_1"], cancelled=lambda: True)
+    assert duplicate_classes(chain[:10], cancelled=lambda: False) == duplicate_classes(chain[:10])

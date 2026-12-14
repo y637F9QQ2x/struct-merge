@@ -14,12 +14,14 @@ keywords and cv-qualifiers are ignored, and the C spellings of the integer types
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import replace
 from types import MappingProxyType
 from typing import Iterable, Iterator, Mapping, Optional
 
 from .errors import ModelError
+from .limits import MAX_CANON_TEXT
 from .models import CONFLICT_LAYOUT, CONFLICT_NAME, CONFLICT_TYPE, BaseRef, Member, StructDef
 from .naming import replace_type_names
 from .typeexpr import (
@@ -65,6 +67,36 @@ _C_INT_SHAPES = MappingProxyType({
     ("long", "long", "int"): 8,
 })
 _MAX_TYPEDEF_CHAIN = 32
+_MAX_RENDER_DEPTH = 192
+"""Type expression levels, typedef expansions included, that one canonical text descends.
+
+A level costs at most two Python frames, so rendering stays far below the
+interpreter's recursion limit however deeply hostile typedefs nest."""
+
+
+class _Overflow(ModelError):
+    """A canonical text grew past its limit; :class:`TypeCanon` handles it and never lets it escape."""
+
+
+def _opaque_key(expr: TypeExpr) -> str:
+    """The key that stands for ``expr`` when its canonical text would exceed :data:`.limits.MAX_CANON_TEXT`.
+
+    The key is a digest of the whole tree (every field that takes part in
+    ``TypeExpr`` equality), so equal expressions get equal keys and different
+    ones different keys, whatever order they are met in. It starts with a NUL
+    character, which no name or type text may contain, so no canonical text
+    can equal it.
+    """
+    digest = hashlib.sha256()
+    stack = [expr]
+    while stack:
+        node = stack.pop()
+        fields = tuple((item.name, item.offset, item.display, item.base) for item in node.fields)
+        head = (node.kind, node.name, node.width, node.count, node.tag, node.target is not None,
+                len(node.params), fields)
+        digest.update(repr(head).encode("utf-8", "backslashreplace") + b"\n")
+        stack.extend(reversed(node.children()))
+    return f"\x00{expr.kind}:{digest.hexdigest()}"
 
 
 def _int_name(text: str, width: int) -> Optional[str]:
@@ -117,6 +149,15 @@ class TypeCanon:
     typedef is replaced by what it finally names, so ``DWORD`` (``typedef uint32_t
     DWORD``) equals ``uint32_t`` and ``FOO`` (``typedef struct _FOO FOO``) equals
     ``_FOO``. Results are cached per instance.
+
+    The work is linear in the size of the graph, also for hostile graphs: every
+    typedef is expanded at most once per instance (its text is remembered), no
+    canonical text exceeds :data:`.limits.MAX_CANON_TEXT` characters (a longer
+    typedef expansion is represented by the typedef's name, a longer expression
+    by an opaque key that only an equal expression shares) and expansion stops 192
+    type expression levels down. Only a typedef graph with cycles, a chain of
+    more than 32 typedefs or nesting deeper than 192 levels can make the text
+    of a typedef depend on where its expansion was first reached.
     """
 
     def __init__(self, graph: Optional[TypeGraph] = None) -> None:
@@ -124,6 +165,7 @@ class TypeCanon:
             raise ModelError(f"TypeCanon needs a TypeGraph, not {type(graph).__name__}")
         self._graph = graph
         self._cache: dict = {}
+        self._typedefs: dict[str, str] = {}
 
     @property
     def graph(self) -> Optional[TypeGraph]:
@@ -135,7 +177,10 @@ class TypeCanon:
             raise ModelError(f"expected a TypeExpr, not {type(expr).__name__}")
         cached = self._cache.get(expr)
         if cached is None:
-            cached = normalize_type_text(self._render(expr, ()))
+            try:
+                cached = normalize_type_text(self._render(expr, (), 0, MAX_CANON_TEXT))
+            except _Overflow:
+                cached = _opaque_key(expr)
             self._cache[expr] = cached
         return cached
 
@@ -151,12 +196,17 @@ class TypeCanon:
             return name
         return self._graph.resolve(name) or name
 
-    # Recursion is bounded: TypeExpr trees are at most MAX_EXPR_DEPTH deep and the
-    # typedef chain followed through the graph is limited and cycle-checked.
-    def _render(self, expr: TypeExpr, typedefs: tuple) -> str:
+    # Recursion is bounded by ``depth``: rendering descends at most _MAX_RENDER_DEPTH
+    # type expression levels, typedef expansions included (a typedef whose expansion
+    # would go deeper keeps its name), with one or two Python frames per level.
+    # ``typedefs`` holds the typedefs being expanded (cycle check), ``depth`` the
+    # levels above ``expr`` and ``limit`` the longest text the rendering may produce;
+    # a longer one raises _Overflow as soon as it is detected.
+    def _render(self, expr: TypeExpr, typedefs: tuple, depth: int, limit: int) -> str:
         kind = expr.kind
+        level = depth + 1
         if kind == KIND_NAMED:
-            return self._named(expr.name, typedefs)
+            return self._named(expr.name, typedefs, level)
         if kind == KIND_LEAF:
             return normalize_type_text(expr.name, expr.width) or "?"
         if kind == KIND_POINTER:
@@ -164,24 +214,46 @@ class TypeCanon:
             if expr.target.kind == KIND_FUNCTION:
                 function = expr.target
                 assert function.target is not None
-                params = ",".join(self._render(param, typedefs) for param in function.params)
-                return f"{self._render(function.target, typedefs)}(*)({params})"
-            return f"{self._render(expr.target, typedefs)}*"
-        if kind == KIND_ARRAY:
+                params = self._join(function.params, typedefs, level + 1, limit)
+                text = f"{self._render(function.target, typedefs, level + 1, limit)}(*)({params})"
+            else:
+                text = f"{self._render(expr.target, typedefs, level, limit)}*"
+        elif kind == KIND_ARRAY:
             assert expr.target is not None
-            return f"{self._render(expr.target, typedefs)}[{expr.count:#x}]"
-        if kind == KIND_FUNCTION:
+            text = f"{self._render(expr.target, typedefs, level, limit)}[{expr.count:#x}]"
+        elif kind == KIND_FUNCTION:
             assert expr.target is not None
-            params = ",".join(self._render(param, typedefs) for param in expr.params)
-            return f"{self._render(expr.target, typedefs)}({params})"
-        parts = []
-        for item in expr.fields:
-            prefix = "base " if item.base else ""
-            name = f" {item.name}" if item.name else ""
-            parts.append(f"{item.offset:#x}:{prefix}{self._render(item.type, typedefs)}{name};")
-        return f"{kind}{{{''.join(parts)}}}"
+            params = self._join(expr.params, typedefs, level, limit)
+            text = f"{self._render(expr.target, typedefs, level, limit)}({params})"
+        else:
+            parts = []
+            size = 0
+            for item in expr.fields:
+                prefix = "base " if item.base else ""
+                name = f" {item.name}" if item.name else ""
+                part = f"{item.offset:#x}:{prefix}{self._render(item.type, typedefs, level, limit)}{name};"
+                size += len(part)
+                if size > limit:
+                    raise _Overflow("canonical type text too long")
+                parts.append(part)
+            text = f"{kind}{{{''.join(parts)}}}"
+        if len(text) > limit:
+            raise _Overflow("canonical type text too long")
+        return text
 
-    def _named(self, name: str, typedefs: tuple) -> str:
+    def _join(self, params: tuple, typedefs: tuple, depth: int, limit: int) -> str:
+        """The rendered ``params`` separated by commas (raises _Overflow past ``limit``)."""
+        pieces = []
+        size = 0
+        for param in params:
+            piece = self._render(param, typedefs, depth, limit)
+            size += len(piece) + 1
+            if size > limit:
+                raise _Overflow("canonical type text too long")
+            pieces.append(piece)
+        return ",".join(pieces)
+
+    def _named(self, name: str, typedefs: tuple, level: int) -> str:
         graph = self._graph
         if graph is None:
             return name
@@ -190,11 +262,23 @@ class TypeCanon:
             return name  # unknown, dangling or cyclic: the name is all there is
         named = graph.get(resolved)
         assert named is not None
-        if named.kind == "typedef" and named.definition.kind != KIND_NAMED:
-            if resolved in typedefs or len(typedefs) >= _MAX_TYPEDEF_CHAIN:
-                return resolved
-            return self._render(named.definition, typedefs + (resolved,))
-        return resolved
+        if named.kind != "typedef" or named.definition.kind == KIND_NAMED:
+            return resolved
+        known = self._typedefs.get(resolved)
+        if known is not None:
+            return known
+        if (
+            resolved in typedefs
+            or len(typedefs) >= _MAX_TYPEDEF_CHAIN
+            or level + named.definition.depth > _MAX_RENDER_DEPTH
+        ):
+            return resolved  # being expanded (a cycle), or too far down: keep the name
+        try:
+            text = self._render(named.definition, typedefs + (resolved,), level, MAX_CANON_TEXT)
+        except _Overflow:
+            text = resolved  # too long to compare by content: compare by name, like a structure
+        self._typedefs[resolved] = text
+        return text
 
 
 def _canon(canon: Optional[TypeCanon]) -> TypeCanon:

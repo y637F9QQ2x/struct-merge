@@ -209,7 +209,7 @@ def test_no_personal_paths_or_attribution_in_shipped_files():
     home = "/" + "Users" + "/"
     forbidden = (
         "c:" + home.lower(), "c:\\" + "users\\", "c:" + "/tools/", "c:\\" + "tools\\", "/" + "home/",
-        "appdata" + "/local/temp", "co-authored" + "-by", "generated " + "with claude", "anthro" + "pic",
+        "appdata" + "/local/temp", "co-authored" + "-by", "generated " + "with cl" + "aude", "anthro" + "pic",
     )
     for path in _shipped_files():
         with open(path, "rb") as handle:

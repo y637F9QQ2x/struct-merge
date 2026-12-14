@@ -12,6 +12,10 @@ MAX_NAME_LENGTH = 4096
 MAX_TYPE_TEXT_LENGTH = 16384
 """Characters in the text form of a type."""
 
+MAX_CANON_TEXT = 16384
+"""Characters in one canonical type text: a longer typedef expansion is replaced by the
+typedef's name, a longer type expression by an opaque key (see :class:`.canon.TypeCanon`)."""
+
 MAX_TEXT_LENGTH = 4096
 """Characters in other short texts (conflict resolutions, locations)."""
 

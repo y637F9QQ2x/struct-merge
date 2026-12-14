@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Mapping, MutableSet, Optional
+from typing import Mapping, MutableMapping, MutableSet, Optional
 
 from .limits import MAX_NAME_LENGTH, MAX_TYPE_TEXT_LENGTH
 
@@ -141,8 +141,14 @@ def _with_suffix(name: str, suffix: str) -> str:
     return name[: MAX_NAME_LENGTH - len(suffix)] + suffix
 
 
-def unique_name(name: str, used: MutableSet[str], offset: Optional[int] = None) -> str:
-    """``name`` or, when it is taken, ``name_<offset hex>`` / ``name_<n>``; the result is added to ``used``."""
+def unique_name(name: str, used: MutableSet[str], offset: Optional[int] = None,
+                counters: Optional[MutableMapping[str, int]] = None) -> str:
+    """``name`` or, when it is taken, ``name_<offset hex>`` / ``name_<n>``; the result is added to ``used``.
+
+    ``counters`` (a dict owned by the caller, valid while ``used`` only grows) remembers
+    where the ``_<n>`` search for each name stopped, so naming many duplicates of one
+    name costs linear instead of quadratic time. The result does not depend on it.
+    """
     if name not in used:
         used.add(name)
         return name
@@ -151,11 +157,13 @@ def unique_name(name: str, used: MutableSet[str], offset: Optional[int] = None) 
         if candidate not in used:
             used.add(candidate)
             return candidate
-    counter = 2
+    counter = 2 if counters is None else max(2, counters.get(name, 2))
     while True:  # terminates: at most len(used) + 1 candidates are taken
         candidate = _with_suffix(name, f"_{counter}")
         if candidate not in used:
             used.add(candidate)
+            if counters is not None:
+                counters[name] = counter + 1
             return candidate
         counter += 1
 

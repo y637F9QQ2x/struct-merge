@@ -55,6 +55,7 @@ from .checks import check_text
 from .errors import MergeError, ModelError
 from .limits import (
     MAX_CHOICE_LABEL,
+    MAX_MEMBERS,
     MAX_MERGE_INPUTS,
     MAX_NAME_LENGTH,
     MAX_NESTING_DEPTH,
@@ -390,8 +391,12 @@ def _merge(sources: list, out_name: str, aliases: dict, ctx: _Ctx, inherited: li
     kept_pads = [
         replace(m, origin=(0, index)) for index, m in enumerate(sources[0].members) if m.is_padding and m.size > 0
     ]
-    members = _with_padding(members, size, kept_pads)
-    return StructDef(out_name, size, members, False, kept_bases)
+    padded = _with_padding(members, size, kept_pads)
+    if len(padded) > MAX_MEMBERS:
+        # Generated filler is not written back (only data members and the kept
+        # structure's own filler are); it must not make a valid merge fail.
+        padded = _with_padding(members, size, kept_pads, generate=False)
+    return StructDef(out_name, size, padded, False, kept_bases)
 
 
 def _clusters(entries: list) -> list:
@@ -1026,6 +1031,7 @@ def _resolve_markers(markers: list, chosen: list, ctx: _Ctx) -> list:
 def _dedupe_names(members: list, ctx: Optional[_Ctx], *, by_offset: bool) -> list:
     """Rename members whose (non-empty) name is already used; record the renames."""
     used: set[str] = set()
+    counters: dict[str, int] = {}
     holders: dict[str, Member] = {}
     result = []
     for member in members:
@@ -1038,7 +1044,7 @@ def _dedupe_names(members: list, ctx: Optional[_Ctx], *, by_offset: bool) -> lis
             holders[name] = member
             result.append(member)
             continue
-        new_name = unique_name(name, used, member.offset if by_offset else None)
+        new_name = unique_name(name, used, member.offset if by_offset else None, counters)
         renamed = replace(member, name=new_name)
         if ctx is not None:
             holder = holders[name]
@@ -1054,11 +1060,12 @@ def _dedupe_names(members: list, ctx: Optional[_Ctx], *, by_offset: bool) -> lis
     return result
 
 
-def _with_padding(members: list, size: int, kept_pads: Iterable[Member] = ()) -> list:
+def _with_padding(members: list, size: int, kept_pads: Iterable[Member] = (), *, generate: bool = True) -> list:
     """``members`` plus padding members that fill every gap up to ``size``.
 
     ``kept_pads`` (filler members of the kept structure) are reused where they lie
-    entirely inside a gap; the rest of every gap gets a generated padding member.
+    entirely inside a gap; the rest of every gap gets a generated padding member
+    (left empty when ``generate`` is false).
     """
     used = {m.name for m in members if m.name}
     pads = sorted((p for p in kept_pads if p.size > 0), key=lambda p: (p.offset, p.size))
@@ -1076,12 +1083,12 @@ def _with_padding(members: list, size: int, kept_pads: Iterable[Member] = ()) ->
         for pad in pads:
             if pad.offset < position or pad.end > stop:
                 continue
-            if pad.offset > position:
+            if pad.offset > position and generate:
                 padding.append(_pad(position, pad.offset - position, used))
             name = unique_name(pad.name, used, pad.offset) if pad.name else pad.name
             padding.append(pad if name == pad.name else replace(pad, name=name))
             position = pad.end
-        if position < stop:
+        if position < stop and generate:
             padding.append(_pad(position, stop - position, used))
     return sorted(members + padding, key=_order)
 

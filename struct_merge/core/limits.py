@@ -40,6 +40,12 @@ MAX_EXPR_DEPTH = 64
 MAX_EXPR_NODES = 200000
 """Nodes of a type expression."""
 
+MAX_READ_MEMBERS = 1 << 17
+"""Members (inline structure members included, once per use) read for one structure."""
+
+MAX_READ_NODES = 1 << 19
+"""Type expression nodes built while reading one structure (all of its members together)."""
+
 MAX_ARRAY_COUNT = 1 << 32
 """Elements of an array type."""
 

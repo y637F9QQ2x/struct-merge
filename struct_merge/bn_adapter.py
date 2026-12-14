@@ -12,6 +12,7 @@ results are written back with ``define_user_type``, ``define_user_data_var``,
 
 from __future__ import annotations
 
+import bisect
 import contextlib
 import threading
 from dataclasses import dataclass, field
@@ -27,7 +28,10 @@ from .core.limits import (
     MAX_GRAPH_TYPES,
     MAX_MEMBERS,
     MAX_NAME_LENGTH,
+    MAX_EXPR_NODES,
     MAX_NESTING_DEPTH,
+    MAX_READ_MEMBERS,
+    MAX_READ_NODES,
     MAX_STRUCT_SIZE,
     MAX_TYPE_TEXT_LENGTH,
 )
@@ -104,6 +108,43 @@ class Cancelled(StructMergeError):
 
 class _Unsupported(Exception):
     """A type that the core cannot represent; the type is skipped with a warning."""
+
+
+_POLL_EVERY = 1024
+
+
+class _Budget:
+    """Work left for one read: members and expression nodes, shared by every nesting level.
+
+    Inline structure types are expanded once per use, so a structure whose members share
+    one large inline type costs members x nested members; the budget bounds that total.
+    """
+
+    __slots__ = ("members", "nodes", "cancelled", "_spent")
+
+    def __init__(self, members: int, nodes: int, cancelled: Optional[Callable[[], bool]] = None) -> None:
+        self.members = members
+        self.nodes = nodes
+        self.cancelled = cancelled
+        self._spent = 0
+
+    def _poll(self, amount: int) -> None:
+        before = self._spent
+        self._spent += amount
+        if self.cancelled is not None and before // _POLL_EVERY != self._spent // _POLL_EVERY and self.cancelled():
+            raise Cancelled("cancelled")
+
+    def spend_members(self, count: int) -> None:
+        self.members -= count
+        if self.members < 0:
+            raise _Unsupported("the structure is too large to examine")
+        self._poll(count)
+
+    def spend_node(self) -> None:
+        self.nodes -= 1
+        if self.nodes < 0:
+            raise _Unsupported("the type is too large to examine")
+        self._poll(1)
 
 
 # ------------------------------------------------------------------ logging
@@ -244,7 +285,8 @@ def _read_bases(t: Any) -> tuple:
     return tuple(result)
 
 
-def expr_from_bn(t: Any, *, expand_registered: bool = False, _depth: int = 0) -> TypeExpr:
+def expr_from_bn(t: Any, *, expand_registered: bool = False, _depth: int = 0,
+                 _budget: Optional[_Budget] = None) -> TypeExpr:
     """A :class:`TypeExpr` for a Binary Ninja type.
 
     Named types become ``named`` references. A registered structure is expanded
@@ -252,6 +294,11 @@ def expr_from_bn(t: Any, *, expand_registered: bool = False, _depth: int = 0) ->
     """
     if _depth >= MAX_EXPR_DEPTH:
         raise _Unsupported("the type is nested too deeply")
+    if _budget is None:
+        # Every node read here becomes a node of the result, which may have at most
+        # MAX_EXPR_NODES: stop before building more instead of checking afterwards.
+        _budget = _Budget(0, MAX_EXPR_NODES)
+    _budget.spend_node()
     tc = _type_class(t)
     width = _width(t)
     depth = _depth + 1
@@ -261,13 +308,13 @@ def expr_from_bn(t: Any, *, expand_registered: bool = False, _depth: int = 0) ->
             return TypeExpr.leaf(type_text(t), width)
         return TypeExpr.named(name, _NTR_TAGS.get(_int(getattr(t, "named_type_class", 0)), ""), width)
     if tc == _POINTER:
-        return TypeExpr.pointer(expr_from_bn(t.target, _depth=depth), width)
+        return TypeExpr.pointer(expr_from_bn(t.target, _depth=depth, _budget=_budget), width)
     if tc == _ARRAY:
         count = min(max(_int(t.count), 0), MAX_ARRAY_COUNT)
-        return TypeExpr.array(expr_from_bn(t.element_type, _depth=depth), count, width)
+        return TypeExpr.array(expr_from_bn(t.element_type, _depth=depth, _budget=_budget), count, width)
     if tc == _FUNCTION:
-        ret = expr_from_bn(t.return_value, _depth=depth)
-        params = [expr_from_bn(p.type, _depth=depth) for p in t.parameters]
+        ret = expr_from_bn(t.return_value, _depth=depth, _budget=_budget)
+        params = [expr_from_bn(p.type, _depth=depth, _budget=_budget) for p in t.parameters]
         return TypeExpr.function(ret, params)
     if tc == _STRUCTURE:
         registered = _registered(t)
@@ -282,7 +329,7 @@ def expr_from_bn(t: Any, *, expand_registered: bool = False, _depth: int = 0) ->
         ]
         for member in t.members:
             fields.append(
-                Field(_member_name(member), _int(member.offset), expr_from_bn(member.type, _depth=depth), type_text(member.type))
+                Field(_member_name(member), _int(member.offset), expr_from_bn(member.type, _depth=depth, _budget=_budget), type_text(member.type))
             )
         if _variant(t) == _UNION_VARIANT:
             return TypeExpr.union(fields, width)
@@ -326,13 +373,17 @@ def _bits(member: Any, size: int) -> tuple:
     return position, width, (position + width + 7) // 8
 
 
-def _read_struct(name: str, t: Any, depth: int = 0) -> tuple:
+def _read_struct(name: str, t: Any, depth: int = 0, budget: Optional[_Budget] = None,
+                 cancelled: Optional[Callable[[], bool]] = None) -> tuple:
     """``(StructDef, Binary Ninja members)`` for a structure type."""
     if depth >= MAX_NESTING_DEPTH:
         raise _Unsupported("inline structures are nested too deeply")
+    if budget is None:
+        budget = _Budget(MAX_READ_MEMBERS, MAX_READ_NODES, cancelled)
     raw = list(t.members)
     if len(raw) > MAX_MEMBERS:
         raise _Unsupported(f"more than {MAX_MEMBERS} members")
+    budget.spend_members(len(raw))
     members = []
     for member in raw:
         mtype = member.type
@@ -340,7 +391,7 @@ def _read_struct(name: str, t: Any, depth: int = 0) -> tuple:
         text = type_text(mtype)
         nested = None
         if _type_class(mtype) == _STRUCTURE and _registered(mtype) is None:
-            nested, _ = _read_struct("", mtype, depth + 1)
+            nested, _ = _read_struct("", mtype, depth + 1, budget)
             size = nested.size
         position, bit_width, size = _bits(member, size)
         mname = _member_name(member)
@@ -355,7 +406,7 @@ def _read_struct(name: str, t: Any, depth: int = 0) -> tuple:
                 position,
                 bit_width,
                 nested,
-                expr_from_bn(mtype, _depth=1),
+                expr_from_bn(mtype, _depth=1, _budget=budget),
             )
         )
     bases = _read_bases(t)
@@ -480,7 +531,9 @@ def read_all_structures(
             continue
         seen.add(name)
         try:
-            struct, _ = _read_struct(name, t)
+            struct, _ = _read_struct(name, t, cancelled=cancelled)
+        except Cancelled:
+            raise
         except Exception as exc:  # one unreadable structure must not stop the scan
             warnings.append(f"{name}: {exc}")
             continue
@@ -578,7 +631,7 @@ def snapshot_types(
         kind = _kind_of(t)
         try:
             if kind in ("struct", "union", "class"):
-                struct, raw = _read_struct(name, t)
+                struct, raw = _read_struct(name, t, cancelled=cancelled)
                 snapshot.structs[name] = struct
                 snapshot.bn_members[name] = raw
                 snapshot.graph.add(NamedType(name, kind, structdef_to_expr(struct), struct.size))
@@ -796,6 +849,7 @@ def _function_usages(func: Any, index: int, wanted: set, followed: set, include_
         return
     parameter_ids = {var.identifier for var in func.parameter_vars}
     variables = [var for var in func.vars if var.identifier not in parameter_ids]
+    stack: Optional[list] = None
     for var in variables:
         t = var.type
         if t is None:
@@ -805,7 +859,9 @@ def _function_usages(func: Any, index: int, wanted: set, followed: set, include_
             continue
         identifier = var.identifier
         key = (SITE_VARIABLE, index, identifier)
-        room, neighbor = _stack_room(var, variables)
+        if stack is None:
+            stack = _stack_slots(variables)
+        room, neighbor = _stack_room(var, variables, stack)
         location = f"{start:#x} {name_text(var.name)}"
         if followed and any(name_text(ref.name) in followed for ref in refs):
             scan.follow.append((SITE_VARIABLE, (func, var)))
@@ -816,20 +872,31 @@ def _function_usages(func: Any, index: int, wanted: set, followed: set, include_
         scan.objects[key] = (func, var)
 
 
-def _stack_room(var: Any, variables: list) -> tuple:
-    """Bytes from a stack variable to the next stack variable above it, and that variable's name."""
+def _stack_slots(variables: list) -> list:
+    """``[(storage, position)]`` of the stack variables in ``variables``, sorted (built once per function)."""
+    return sorted(
+        (_int(getattr(other, "storage", 0)), position) for position, other in enumerate(variables)
+        if _int(getattr(other, "source_type", -1)) == _STACK_VARIABLE
+    )
+
+
+def _stack_room(var: Any, variables: list, stack: Optional[list] = None) -> tuple:
+    """Bytes from a stack variable to the next stack variable above it, and that variable's name.
+
+    ``stack`` is :func:`_stack_slots` of ``variables``; passing it avoids a scan of every
+    variable per call.
+    """
     if _int(getattr(var, "source_type", -1)) != _STACK_VARIABLE:
         return -1, ""
     storage = _int(getattr(var, "storage", 0))
-    above = [
-        (_int(getattr(other, "storage", 0)), other) for other in variables
-        if other is not var and _int(getattr(other, "source_type", -1)) == _STACK_VARIABLE
-        and _int(getattr(other, "storage", 0)) > storage
-    ]
-    if not above:
+    if stack is None:
+        stack = _stack_slots(variables)
+    # The first slot above ``storage``; among equal offsets the earliest variable wins.
+    index = bisect.bisect_left(stack, (storage + 1, -1))
+    if index >= len(stack):
         return -1, ""
-    offset, other = min(above, key=lambda pair: pair[0])
-    return offset - storage, f"the stack variable {name_text(other.name)}"
+    offset, position = stack[index]
+    return offset - storage, f"the stack variable {name_text(variables[position].name)}"
 
 
 def _call_sites(func: Any) -> list:

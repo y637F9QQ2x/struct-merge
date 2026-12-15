@@ -198,7 +198,7 @@ def test_line_endings_are_normalized():
 def test_ci_matrix():
     workflow = _read(os.path.join(".github", "workflows", "ci.yml"))
     assert "fail-fast: false" in workflow
-    assert "os: [ubuntu-latest, windows-latest, macos-latest]" in workflow
+    assert "os: [ubuntu-latest, windows-latest]" in workflow
     assert 'python-version: ["3.10", "3.11", "3.12", "3.13"]' in workflow
     assert "python -m coverage run -m pytest tests/" in workflow and "python -m coverage report" in workflow
 

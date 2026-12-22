@@ -617,6 +617,24 @@ def test_an_unreadable_old_history_key_is_left_alone():
                        "it is left unchanged and this merge is not recorded")
 
 
+
+def test_records_that_do_not_fit_when_histories_are_combined_are_reported():
+    from struct_merge.core.limits import MAX_HISTORY_RECORDS
+
+    view = new_view()
+    current = [_old_record(8 + i, f"2026-12-01T10:{i // 60:02d}:{i % 60:02d}+00:00")
+               for i in range(MAX_HISTORY_RECORDS)]
+    earlier = [_old_record(4, "2026-11-01T00:00:00+00:00"), _old_record(6, "2026-11-02T00:00:00+00:00")]
+    view.metadata_store[adapter.STATE_KEY] = dumps_history(current)
+    view.metadata_store[adapter.LEGACY_HISTORY_KEY] = dumps_history(earlier)
+    records, problem, dropped = adapter.load_history_counted(view)
+    assert dropped == 2 and records == current  # the two older records made room, not the newest ones
+    assert problem == (f"at least 2 older history records were dropped when the history of an earlier version "
+                       f"was added (the history keeps at most {MAX_HISTORY_RECORDS} records)")
+    assert adapter.load_history(view) == (records, problem)
+    view.metadata_store.pop(adapter.LEGACY_HISTORY_KEY)
+    assert adapter.load_history_counted(view) == (current, None, 0)
+
 def test_record_for():
     sample = sample_view()
     names = ["Node", "struct_2"]

@@ -56,6 +56,7 @@ class TypeGraph:
 
     def __init__(self, types: Iterable[NamedType] = ()) -> None:
         self._types: dict[str, NamedType] = {}
+        self._resolved: dict[str, Optional[str]] = {}  # memo of resolve(); cleared by add()
         for named in types:
             self.add(named)
 
@@ -67,6 +68,7 @@ class TypeGraph:
         if len(self._types) >= MAX_GRAPH_TYPES:
             raise ModelError(f"more than {MAX_GRAPH_TYPES} named types")
         self._types[named.name] = named
+        self._resolved.clear()
 
     def get(self, name: str) -> Optional[NamedType]:
         return self._types.get(name)
@@ -88,22 +90,38 @@ class TypeGraph:
     def resolve(self, name: str) -> Optional[str]:
         """Follow typedef aliases (``typedef A B``) to the type they finally name.
 
-        Returns ``None`` for cyclic or dangling alias chains.
+        Returns ``None`` for cyclic or dangling alias chains. Every name on the
+        chain gets the same answer and it is remembered for all of them, so each
+        alias is followed once per graph however long the chains are and however
+        often they are asked for (the work stays linear for hostile graphs too).
         """
-        seen: set[str] = set()
+        memo = self._resolved
+        if name in memo:
+            return memo[name]
+        seen: dict[str, None] = {}
         current = name
+        result: Optional[str]
         while True:
+            if current in memo:
+                result = memo[current]
+                break
             if current in seen:
-                return None
-            seen.add(current)
+                result = None
+                break
+            seen[current] = None
             named = self._types.get(current)
             if named is None:
-                return None
+                result = None
+                break
             definition = named.definition
             if named.kind == "typedef" and definition.kind == KIND_NAMED:
                 current = definition.name
                 continue
-            return current
+            result = current
+            break
+        for visited in seen:
+            memo[visited] = result
+        return result
 
     def width_of(self, name: str) -> Optional[int]:
         """Width in bytes of the type ``name`` (following aliases); None when unknown."""

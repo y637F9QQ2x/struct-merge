@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from typing import Mapping, MutableMapping, MutableSet, Optional
 
+from .errors import ModelError
 from .limits import MAX_NAME_LENGTH, MAX_TYPE_TEXT_LENGTH
 
 __all__ = [
@@ -172,12 +173,16 @@ def _is_word_char(ch: str) -> bool:
     return ch.isalnum() or ch in "_$@?" or ord(ch) > 127
 
 
-def replace_type_names(text: str, mapping: Mapping[str, str]) -> str:
+def replace_type_names(text: str, mapping: Mapping[str, str], *, clip: bool = False) -> str:
     """Replace whole type names in ``text`` (the text form of a type).
 
     A name matches only where it is not part of a longer identifier, of a
     qualified name (``ns::Name``) or of a template name (``Name<int>``). Longer
     names are tried first, and replaced text is never scanned again.
+
+    A result longer than :data:`.limits.MAX_TYPE_TEXT_LENGTH` raises
+    :class:`.errors.ModelError`; only with ``clip`` (for comparison keys, which
+    are never stored) is it cut to the limit and ended with ``...`` instead.
     """
     if not text or not mapping:
         return text
@@ -212,5 +217,10 @@ def replace_type_names(text: str, mapping: Mapping[str, str]) -> str:
             i += 1
     result = "".join(out)
     if len(result) > MAX_TYPE_TEXT_LENGTH:
+        if not clip:
+            raise ModelError(
+                f"the type text would be {len(result)} characters long once renamed, more than "
+                f"{MAX_TYPE_TEXT_LENGTH}"
+            )
         return result[: MAX_TYPE_TEXT_LENGTH - 3] + "..."
     return result

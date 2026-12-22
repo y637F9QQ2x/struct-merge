@@ -700,6 +700,23 @@ def test_history_failures_do_not_undo_the_merge(monkeypatch):
     assert bn.logged("warn", "the merge history could not be updated: disk full")
 
 
+
+def test_a_full_history_reports_the_dropped_record():
+    from struct_merge.core.limits import MAX_HISTORY_RECORDS
+
+    sample = sample_view()
+    full = [MergeRecord("Old", [f"s{i}"], "prefer_named", 8, 1, 0, 0, [], "2026-11-29T10:15:00+00:00")
+            for i in range(MAX_HISTORY_RECORDS)]
+    sample.view.store_metadata(adapter.HISTORY_KEY, dumps_history(full))
+    choose_node_struct_7_struct_2()
+    plugin.merge_structures(sample.view)
+    stored = history(sample.view)
+    assert len(stored) == MAX_HISTORY_RECORDS and stored[0] == full[1] and stored[-1].target == "Node"
+    assert bn.logged("warn", "at least 1 older merge history records were dropped to make room for this merge")
+    note = f"At least 1 older history record was dropped (the merge history keeps at most {MAX_HISTORY_RECORDS}"
+    assert any(note in text for text in infos())
+    assert note in bn.reports[-1]["plaintext"]
+
 def test_corrupt_history_is_replaced():
     sample = sample_view()
     sample.view.store_metadata(adapter.HISTORY_KEY, "not json")

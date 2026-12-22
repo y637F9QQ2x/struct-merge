@@ -360,7 +360,11 @@ def _collect(sources: list, aliases: dict) -> list:
         indexed = [(index, m) for index, m in enumerate(struct.members) if not m.is_padding]
         indexed.sort(key=lambda pair: (_order(pair[1]), pair[0]))
         for index, original in indexed:
-            member = replace(alias_member(original, aliases), origin=(source, index))
+            try:
+                renamed = alias_member(original, aliases)
+            except ModelError as exc:  # never store a clipped type text
+                raise MergeError(f"the type of {original.name} in {struct.name} cannot be renamed: {exc}") from None
+            member = replace(renamed, origin=(source, index))
             entries.append(_Entry(source, member, original))
     return entries
 

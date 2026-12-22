@@ -10,7 +10,9 @@ from struct_merge.core.history import (
     HISTORY_VERSION,
     MergeRecord,
     append_record,
+    append_record_counted,
     combine_records,
+    combine_records_counted,
     dumps_history,
     loads_history,
 )
@@ -275,3 +277,64 @@ def test_combine_records_keeps_the_newest_records():
     combined = combine_records(current, earlier)
     assert len(combined) == MAX_HISTORY_RECORDS and combined[-5:] == earlier and combined[0] == current[5]
     assert dumps_history(combined)  # still storable
+
+
+def test_append_record_counts_what_it_drops(monkeypatch):
+    records = [record(size=i) for i in range(5)]
+    assert append_record_counted(records, record(size=99), limit=3) == (
+        [record(size=3), record(size=4), record(size=99)], 3
+    )
+    assert append_record_counted(records, record(size=99)) == (records + [record(size=99)], 0)
+    full = [record(size=i) for i in range(MAX_HISTORY_RECORDS)]
+    kept, dropped = append_record_counted(full, record(size=99))
+    assert dropped == 1 and len(kept) == MAX_HISTORY_RECORDS and kept[0] == full[1]
+    # Records dropped for the text size are counted too.
+    every = [_named_record(index, 5) for index in range(40)]
+    monkeypatch.setattr(history_module, "MAX_HISTORY_TEXT", 2000)
+    kept, dropped = append_record_counted(every[:-1], every[-1])
+    assert 0 < dropped == 40 - len(kept) and kept == every[40 - len(kept):]
+    assert append_record(every[:-1], every[-1]) == kept
+
+
+def test_combine_records_counts_what_it_drops():
+    current = [record(size=i) for i in range(MAX_HISTORY_RECORDS)]
+    earlier = [record(size=MAX_HISTORY_RECORDS + i) for i in range(5)]
+    assert combine_records_counted(current, earlier) == (combine_records(current, earlier), 5)
+    assert combine_records_counted(current[:3], earlier) == (current[:3] + earlier, 0)
+
+
+def _at(minute: int, zone: str = "+00:00") -> str:
+    return f"2026-12-01T10:{minute:02d}:00{zone}"
+
+
+def test_combine_records_keeps_the_newest_records_by_time():
+    # The current history is full and newer than every record left under the earlier key.
+    current = [record(size=i, time=_at(30 + i % 20)) for i in range(MAX_HISTORY_RECORDS)]
+    earlier = [record(size=MAX_HISTORY_RECORDS + i, time=_at(i)) for i in range(5)]
+    combined, dropped = combine_records_counted(current, earlier)
+    assert dropped == 5 and combined == current  # the five older earlier records go, not current ones
+    # An earlier record newer than everything survives, in its place after the current ones.
+    newest = record(size=7777, time=_at(59))
+    combined, dropped = combine_records_counted(current, earlier + [newest])
+    assert dropped == 6 and combined[-1] == newest and len(combined) == MAX_HISTORY_RECORDS
+    assert combined[:-1] == current[1:]  # the oldest current record (10:30, first of its minute) made room
+    # Offsets are compared as instants: 11:00+02:00 is 09:00 UTC, older than every 10:xx UTC record.
+    shifted = record(size=8888, time="2026-12-01T11:00:00+02:00")
+    combined, dropped = combine_records_counted(current, [shifted])
+    assert dropped == 1 and shifted not in combined and combined == current
+    # Records without a time (version 1) count as the oldest.
+    untimed = record(size=9999)
+    combined, dropped = combine_records_counted(current, [untimed])
+    assert dropped == 1 and combined == current
+
+
+def test_time_keys_order_instants():
+    key = history_module._time_key
+    assert key(record()) == (0,)
+    assert key(record(time="2026-12-01T10:00:00Z")) == key(record(time="2026-12-01T10:00:00+00:00"))
+    assert key(record(time="2026-12-01T10:00:00")) == key(record(time="2026-12-01T12:00:00+02:00"))
+    assert key(record(time="2026-12-01T10:00:00.5")) > key(record(time="2026-12-01T10:00:00.499999"))
+    assert key(record(time="2026-12-01T10:00:00-01:30")) > key(record(time="2026-12-01T11:00:00+00:00"))
+    assert key(record(time="2026-13-01T10:00:00")) == (0,)  # matches the pattern, but no month 13
+    assert key(record(time="0001-01-01T00:00:00+01:00")) == (0,)  # before the first representable instant
+

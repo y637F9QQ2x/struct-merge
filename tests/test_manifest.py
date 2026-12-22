@@ -83,7 +83,7 @@ def test_metadata_version_and_api(manifest):
 def test_version(manifest):
     version = manifest["version"]
     assert VERSION_RE.fullmatch(version)
-    assert version == "1.0.3" == __version__
+    assert version == "1.0.4" == __version__
 
 
 def test_types(manifest):
@@ -199,6 +199,7 @@ def test_ci_matrix():
     workflow = _read(os.path.join(".github", "workflows", "ci.yml"))
     assert "fail-fast: false" in workflow
     assert "os: [ubuntu-latest, windows-latest]" in workflow
+    assert "macos" not in workflow.lower()  # scarce macOS runners get cancelled under a release wave
     assert 'python-version: ["3.10", "3.11", "3.12", "3.13"]' in workflow
     assert "python -m coverage run -m pytest tests/" in workflow and "python -m coverage report" in workflow
 

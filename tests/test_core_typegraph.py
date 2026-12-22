@@ -84,6 +84,61 @@ def test_long_alias_chain_is_resolved_without_recursion():
     assert graph.resolve("T19999") == "Base" and graph.width_of("T19999") == 4
 
 
+
+class _CountingTypes(dict):
+    """The graph's name index, counting lookups (each one is one step along an alias chain)."""
+
+    lookups = 0
+
+    def get(self, key, default=None):
+        self.lookups += 1
+        return super().get(key, default)
+
+
+def _chain(count: int) -> list:
+    """``T0`` -> ``T1`` -> ... -> ``T{count - 1}`` -> ``End``, a chain of pure aliases."""
+    return [typedef(f"T{i}", TypeExpr.named(f"T{i + 1}" if i + 1 < count else "End")) for i in range(count)] + [
+        struct("End", width=4)
+    ]
+
+
+def test_every_alias_of_a_long_chain_is_followed_once():
+    count = 100000
+    graph = TypeGraph(_chain(count))
+    counting = _CountingTypes(graph._types)
+    graph._types = counting
+    # Asking for every alias of the chain, from the far end first, used to take count ** 2 / 2 steps.
+    assert all(graph.resolve(f"T{i}") == "End" for i in range(count - 1, -1, -1))
+    assert graph.resolve("T0") == "End" and graph.width_of("T5") == 4
+    assert counting.lookups <= 2 * (count + 1) + 1
+
+
+def test_resolve_memo_keeps_cycles_dangling_names_and_additions_right():
+    graph = TypeGraph([typedef("Into", TypeExpr.named("Loop1")), typedef("Loop1", TypeExpr.named("Loop2")),
+                       typedef("Loop2", TypeExpr.named("Loop1")), typedef("Dangling", TypeExpr.named("Missing"))])
+    for _ in range(2):  # the second round is answered from the memo
+        assert [graph.resolve(name) for name in ("Into", "Loop2", "Loop1", "Dangling", "Missing")] == [None] * 5
+    graph.add(struct("Missing"))  # a new type changes the answers: the memo is dropped
+    assert graph.resolve("Dangling") == "Missing" and graph.resolve("Missing") == "Missing"
+    assert graph.resolve("Into") is None
+
+
+def test_type_canon_resolves_a_long_alias_chain_in_linear_work():
+    from struct_merge.core.canon import TypeCanon, identity_key
+    from struct_merge.core.models import Member
+
+    count = 100000
+    graph = TypeGraph(_chain(count))
+    counting = _CountingTypes(graph._types)
+    graph._types = counting
+    canon = TypeCanon(graph)
+    members = [Member(0, "m", f"T{i}", 4, type_expr=TypeExpr.named(f"T{i}")) for i in range(count - 1, -1, -97)]
+    keys = {identity_key(member, canon) for member in members}
+    assert len(keys) == 1  # every alias names End
+    assert {canon.resolve_name(f"T{i}") for i in range(0, count, 101)} == {"End"}
+    # Each alias is followed once; the rest are memo hits and lookups of the resolved type.
+    assert counting.lookups <= 2 * (count + 1) + 4 * (len(members) + count // 101 + 1)
+
 def test_by_value_names():
     graph = TypeGraph(
         [

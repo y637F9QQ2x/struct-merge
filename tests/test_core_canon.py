@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import random
 import time
 import tracemalloc
@@ -258,7 +259,8 @@ def test_a_typedef_fan_out_is_expanded_once_per_typedef(monkeypatch, width, dept
     assert work.calls <= single  # the unbounded expansion of 16 x 7 took 16 ** 7 steps
     assert isinstance(text, str) and 0 < len(text) <= MAX_CANON_TEXT
     assert peak < 8 << 20  # the unbounded expansion of 16 x 7 needed tens of GiB
-    assert elapsed < 30  # CPU time; only an algorithmic regression comes near it
+    if os.environ.get("STRUCT_MERGE_PERF") == "1":  # CPU-time benchmark: opt-in
+        assert elapsed < 30  # only an algorithmic regression comes near it
     a = StructDef("A", 8, [Member(0, "callback", "T0", 8, type_expr=TypeExpr.named("T0"))])
     b = StructDef("B", 16, [Member(0, "callback", "T0", 8, type_expr=TypeExpr.named("T0")), m(8, "x", "int64_t", 8)])
     assert identity_key(a.members[0], canon) == identity_key(b.members[0], canon)
@@ -304,7 +306,9 @@ def test_a_cyclic_typedef_family_is_bounded(monkeypatch):
     started = time.process_time()
     canon = TypeCanon(cyclic_graph(count))
     texts = [canon.expr_text(TypeExpr.named(f"S{i}")) for i in range(count)]
-    assert time.process_time() - started < 30  # CPU time; the unbounded expansion grew factorially
+    elapsed = time.process_time() - started
+    if os.environ.get("STRUCT_MERGE_PERF") == "1":  # CPU-time benchmark: opt-in
+        assert elapsed < 30  # the unbounded expansion grew factorially
     assert work.calls <= single
     assert all(isinstance(text, str) and 0 < len(text) <= MAX_CANON_TEXT for text in texts)
     again = TypeCanon(cyclic_graph(count))

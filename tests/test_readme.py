@@ -84,3 +84,13 @@ def test_license_section_and_no_byline():
 def test_history_keys_are_documented():
     history = " ".join(_section("Merge history").split())
     assert "`struct_merge.state`" in history and "`struct_merge.history`" in history
+
+
+def test_installation_is_documented():
+    readme = _readme()
+    headings = [line for line in readme.splitlines() if line.startswith("## ")]
+    assert headings.index("## Installation") == headings.index("## Features") + 1
+    assert headings.index("## Usage") == headings.index("## Installation") + 1
+    installation = " ".join(_section("Installation").split())
+    assert "Extension Manager (`Plugins > Manage Extensions`)" in installation
+    assert "user plugin folder" in installation and "10601" in installation

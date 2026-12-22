@@ -141,8 +141,21 @@ def test_replace_type_names_prefers_longer_names_and_never_rescans():
 
 def test_replace_type_names_caps_the_result():
     text = " ".join(["a"] * 5000)
-    result = replace_type_names(text, {"a": "abcdefgh"})
+    result = replace_type_names(text, {"a": "abcdefgh"}, clip=True)  # comparison keys only
     assert len(result) == MAX_TYPE_TEXT_LENGTH and result.endswith("...")
+
+
+def test_replace_type_names_never_clips_silently():
+    from struct_merge.core.errors import ModelError
+
+    text = " ".join(["a"] * 5000)
+    with pytest.raises(ModelError, match=f"more than {MAX_TYPE_TEXT_LENGTH}"):
+        replace_type_names(text, {"a": "abcdefgh"})
+    # Exactly at the limit is fine; one character more is refused.
+    fits = "a" + "*" * (MAX_TYPE_TEXT_LENGTH - 2)
+    assert replace_type_names(fits, {"a": "ab"}) == "ab" + "*" * (MAX_TYPE_TEXT_LENGTH - 2)
+    with pytest.raises(ModelError):
+        replace_type_names(fits + "*", {"a": "ab"})
 
 
 @pytest.mark.parametrize(

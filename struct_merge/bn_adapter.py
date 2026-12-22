@@ -21,11 +21,12 @@ from typing import Any, Callable, Iterable, Iterator, Optional
 import binaryninja
 
 from .core.errors import ModelError, NewerHistoryError, ParseError, StructMergeError
-from .core.history import MergeRecord, combine_records, dumps_history, loads_history
+from .core.history import MergeRecord, combine_records_counted, dumps_history, loads_history
 from .core.limits import (
     MAX_ARRAY_COUNT,
     MAX_EXPR_DEPTH,
     MAX_GRAPH_TYPES,
+    MAX_HISTORY_RECORDS,
     MAX_MEMBERS,
     MAX_NAME_LENGTH,
     MAX_EXPR_NODES,
@@ -69,6 +70,7 @@ __all__ = [
     "inherited_members",
     "list_structures",
     "load_history",
+    "load_history_counted",
     "read_structures",
     "read_type_graph",
     "save_history",
@@ -1415,8 +1417,11 @@ def _parse_history(raw: Any) -> tuple:
         return [], f"the stored merge history is unreadable and will be replaced ({exc})"
 
 
-def load_history(bv: Any) -> tuple:
-    """``(records, problem)``; ``problem`` explains why a stored history was ignored.
+def load_history_counted(bv: Any) -> tuple:
+    """``(records, problem, dropped)``; ``problem`` explains why a stored history was ignored.
+
+    ``dropped`` counts the records that did not fit when the two histories were combined
+    (``problem`` then says so as well).
 
     ``records`` is None when the history was written by a newer version of the
     plugin: it must be left as it is (nothing may be appended to it).
@@ -1429,21 +1434,32 @@ def load_history(bv: Any) -> tuple:
     try:
         current = _stored(bv, STATE_KEY)
     except Exception as exc:
-        return [], f"the merge history cannot be read: {exc}"
+        return [], f"the merge history cannot be read: {exc}", 0
     try:
         earlier = _stored(bv, LEGACY_HISTORY_KEY)
     except Exception as exc:  # never replace or remove what could not be read
         return None, (f"the merge history of an earlier version cannot be read ({exc}); "
-                      "it is left unchanged and this merge is not recorded")
+                      "it is left unchanged and this merge is not recorded"), 0
     if earlier is _ABSENT:
-        return ([], None) if current is _ABSENT else _parse_history(current)
+        return ([], None, 0) if current is _ABSENT else _parse_history(current) + (0,)
     old_records, old_problem = _parse_history(earlier)
     if current is _ABSENT:
-        return old_records, old_problem
+        return old_records, old_problem, 0
     records, problem = _parse_history(current)
     if records is None or old_records is None:  # a newer version wrote one of them: change neither
-        return None, problem if records is None else old_problem
-    return combine_records(records, old_records), "; ".join(p for p in (problem, old_problem) if p) or None
+        return None, problem if records is None else old_problem, 0
+    combined, dropped = combine_records_counted(records, old_records)
+    if dropped:
+        old_problem = "; ".join(p for p in (old_problem, f"at least {dropped} older history records were dropped "
+                                            f"when the history of an earlier version was added "
+                                            f"(the history keeps at most {MAX_HISTORY_RECORDS} records)") if p)
+    return combined, "; ".join(p for p in (problem, old_problem) if p) or None, dropped
+
+
+def load_history(bv: Any) -> tuple:
+    """``(records, problem)`` of :func:`load_history_counted`."""
+    records, problem, _dropped = load_history_counted(bv)
+    return records, problem
 
 
 def save_history(bv: Any, records: list) -> None:

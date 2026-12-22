@@ -125,6 +125,25 @@ def test_compare_report_mentions_truncation(monkeypatch):
     assert "stopped early" in compare_report(a, b, compare_structs(a, b)).text()
 
 
+
+def test_a_truncated_compare_report_prints_lower_bounds(monkeypatch):
+    from struct_merge.core import compare as compare_module
+
+    a = s("A", 64, m(0, "x", "uint8_t[0x40]", 64))
+    b = s("B", 64, *[m(i, f"b{i}", "char", 1) for i in range(64)])
+    complete = compare_report(a, b, compare_structs(a, b)).text()
+    assert "Differences (64)" in complete and "at least" not in complete and "not examined" not in complete
+    monkeypatch.setattr(compare_module, "MAX_COMPARE_PAIR_CHECKS", 5)
+    text = compare_report(a, b, compare_structs(a, b)).text()
+    assert "Differences (at least 5)" in text and "Matching members (at least 0)" in text
+    assert "Only in A (at least 0)" in text and "Only in B (at least 0)" in text
+    assert "59 members were not examined and are not listed as only in one structure" in text
+    monkeypatch.setattr(compare_module, "MAX_COMPARE_PAIR_CHECKS", 63)
+    single = compare_report(a, b, compare_structs(a, b)).text()
+    assert "1 member was not examined and is not listed as only in one structure: another member may overlap it." in (
+        single
+    )
+
 def test_duplicates_report():
     structs = [s("struct_1", 4, m(0, "x", "int32_t", 4)), s("struct_2", 4, m(0, "x", "int32_t", 4)),
                s("Other", 4, m(0, "y", "float", 4)), s("Wide", 4, m(0, "y", "float", 4)),

@@ -285,21 +285,27 @@ def _canon(canon: Optional[TypeCanon]) -> TypeCanon:
     return canon if canon is not None else TypeCanon()
 
 
-def alias_member(member: Member, aliases: Mapping[str, str]) -> Member:
-    """``member`` with type references renamed by ``aliases`` (inline types included)."""
+def alias_member(member: Member, aliases: Mapping[str, str], *, clip: bool = False) -> Member:
+    """``member`` with type references renamed by ``aliases`` (inline types included).
+
+    A type text that renaming makes too long raises :class:`.errors.ModelError`;
+    ``clip`` cuts it instead (see :func:`.naming.replace_type_names`), for members
+    that only serve as comparison keys.
+    """
     if not aliases:
         return member
-    type_str = replace_type_names(member.type_str, aliases)
+    type_str = replace_type_names(member.type_str, aliases, clip=clip)
     type_expr = substitute(member.type_expr, aliases) if member.type_expr is not None else None
-    nested = alias_struct(member.nested, aliases) if member.nested is not None else None
+    nested = alias_struct(member.nested, aliases, clip=clip) if member.nested is not None else None
     if type_str == member.type_str and type_expr is member.type_expr and nested is member.nested:
         return member
     return replace(member, type_str=type_str, type_expr=type_expr, nested=nested)
 
 
-def alias_struct(struct: StructDef, aliases: Mapping[str, str]) -> StructDef:
-    """``struct`` with the type references of all members and bases renamed by ``aliases``."""
-    members = [alias_member(member, aliases) for member in struct.members]
+def alias_struct(struct: StructDef, aliases: Mapping[str, str], *, clip: bool = False) -> StructDef:
+    """``struct`` with the type references of all members and bases renamed by ``aliases`` (``clip``: as
+    :func:`alias_member`)."""
+    members = [alias_member(member, aliases, clip=clip) for member in struct.members]
     bases = tuple(
         BaseRef(aliases.get(base.name, base.name), base.offset, base.width) if aliases.get(base.name) else base
         for base in struct.bases

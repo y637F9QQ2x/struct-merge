@@ -18,8 +18,8 @@ from .core.canon import TypeCanon
 from .core.compare import compare_structs, referenced_duplicates, scan_duplicates
 from .core.errors import Cancelled as CoreCancelled
 from .core.errors import StructMergeError
-from .core.history import append_record
-from .core.limits import MAX_MERGE_INPUTS, MAX_MERGE_UNITS
+from .core.history import append_record_counted
+from .core.limits import MAX_HISTORY_RECORDS, MAX_MERGE_INPUTS, MAX_MERGE_UNITS
 from .core.merge import CHOICE_VARIANT, MergePolicy, choose_struct_name, merge_structs
 from .core.models import split_conflicts
 from .core.report import (
@@ -787,13 +787,16 @@ def _apply(job: _Job, bv: Any, outcome: _Outcome, request: _Request) -> None:
         keep_reasons=outcome.plan.keep_reasons,
     )
     _drop_preview(bv)
-    _record(bv, outcome, result)
-    rendered = _render(_merge_doc(outcome, result))
+    dropped = _record(bv, outcome, result)
+    doc = _merge_doc(outcome, result)
+    if dropped:
+        doc.paragraph(_history_dropped(dropped))
+    rendered = _render(doc)
     job.on_main(lambda: _show_rendered(rendered, bv))
-    job.notify(_summary(outcome, result))
+    job.notify(_summary(outcome, result, dropped))
 
 
-def _summary(outcome: _Outcome, result: Any) -> str:
+def _summary(outcome: _Outcome, result: Any, dropped: int = 0) -> str:
     primary = outcome.primary
     old = primary.names[1:]
     text = (
@@ -818,15 +821,23 @@ def _summary(outcome: _Outcome, result: Any) -> str:
         text += f" {_plural(len(result.warnings), 'warning')} (see the log)."
         for item in result.warnings[:50]:
             adapter.log_warn(item)
+    if dropped:
+        text += " " + _history_dropped(dropped)
     return text
 
 
-def _record(bv: Any, outcome: _Outcome, result: Any) -> None:
+def _history_dropped(dropped: int) -> str:
+    return (f"At least {_plural(dropped, 'older history record')} {'was' if dropped == 1 else 'were'} dropped "
+            f"(the merge history keeps at most {MAX_HISTORY_RECORDS} records; see the log).")
+
+
+def _record(bv: Any, outcome: _Outcome, result: Any) -> int:
+    """Add the merge to the history; returns how many older records were dropped to make room."""
     try:
-        records, problem = adapter.load_history(bv)
+        records, problem, dropped = adapter.load_history_counted(bv)
         if records is None:  # written by a newer version: left unchanged, this merge is not recorded
             adapter.log_warn(problem)
-            return
+            return 0
         if problem:
             adapter.log_warn(problem)
         time = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
@@ -834,9 +845,15 @@ def _record(bv: Any, outcome: _Outcome, result: Any) -> None:
         primary = outcome.primary
         record = adapter.record_for(primary.merged, outcome.plan, policy, outcome.conflict_count, result, time,
                                     reconciled=outcome.reconciled_count)
-        adapter.save_history(bv, append_record(records, record))
+        kept, trimmed = append_record_counted(records, record)
+        adapter.save_history(bv, kept)
+        if trimmed:
+            adapter.log_warn(f"at least {trimmed} older merge history records were dropped to make room for this "
+                             f"merge (the history keeps at most {MAX_HISTORY_RECORDS} records)")
+        return dropped + trimmed
     except Exception as exc:  # the merge itself is done; only the log entry is missing
         adapter.log_warn(f"the merge history could not be updated: {exc}")
+        return 0
 
 
 # ------------------------------------------------------------------ dialogs

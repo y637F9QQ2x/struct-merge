@@ -314,3 +314,50 @@ def test_the_fake_api_is_the_one_under_test():
 
     assert getattr(binaryninja, "FAKE", False)
     assert os.path.abspath(binaryninja.__file__).startswith(os.path.join(ROOT, "tests", "fake_binaryninja"))
+
+
+_CLOCKS = {"perf_counter", "process_time", "monotonic", "time", "perf_counter_ns", "process_time_ns", "monotonic_ns"}
+
+
+def _reads_a_clock(node: ast.AST) -> bool:
+    return any(isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute) and sub.func.attr in _CLOCKS
+               and isinstance(sub.func.value, ast.Name) and sub.func.value.id == "time" for sub in ast.walk(node))
+
+
+def _ungated_clock_asserts(tree: ast.AST) -> list:
+    """Line numbers of asserts that compare a clock reading without a STRUCT_MERGE_PERF gate around them."""
+    clocked = {target.id for node in ast.walk(tree) if isinstance(node, ast.Assign) and _reads_a_clock(node.value)
+               for target in node.targets if isinstance(target, ast.Name)}
+    found = []
+
+    def visit(node: ast.AST, gated: bool) -> None:
+        if isinstance(node, ast.If) and "STRUCT_MERGE_PERF" in ast.dump(node.test):
+            for child in node.body:
+                visit(child, True)
+            for child in node.orelse:
+                visit(child, gated)
+            return
+        if isinstance(node, ast.Assert) and not gated:
+            names = {sub.id for sub in ast.walk(node.test) if isinstance(sub, ast.Name)}
+            if _reads_a_clock(node.test) or names & clocked:
+                found.append(node.lineno)
+        for child in ast.iter_child_nodes(node):
+            visit(child, gated)
+
+    visit(tree, False)
+    return found
+
+
+@pytest.mark.parametrize("path", TEST_FILES, ids=_rel)
+def test_no_elapsed_time_assertion_runs_by_default(path):
+    """Shared CI runners are several times slower than a dev box: clock comparisons are opt-in."""
+    assert _ungated_clock_asserts(_tree(path)) == [], _rel(path)
+
+
+def test_the_clock_check_catches_ungated_asserts():
+    sample = ast.parse(
+        "import os, time\nstart = time.perf_counter()\nassert time.perf_counter() - start < 30\n"
+        "elapsed = time.process_time() - start\nassert elapsed < 30\n"
+        "if os.environ.get('STRUCT_MERGE_PERF') == '1':\n    assert elapsed < 30\n"
+    )
+    assert _ungated_clock_asserts(sample) == [3, 5]

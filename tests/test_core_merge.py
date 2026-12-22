@@ -389,3 +389,21 @@ def test_render_aggregate():
     long = s("", 4, *[m(0, "n" * 1000 + str(i), "int32_t", 4) for i in range(20)], union=True)
     text = render_aggregate(long)
     assert len(text) < MAX_TYPE_TEXT_LENGTH and text.startswith("union { /* 20 members, 0x4 bytes, ")
+
+
+def test_a_type_text_too_long_once_renamed_fails_the_merge_instead_of_being_clipped():
+    from struct_merge.core.canon import alias_member
+
+    long_text = "S*" + "*" * (MAX_TYPE_TEXT_LENGTH - 3)  # a pointer to the source, at the limit
+    member = Member(0, "next", long_text, 8)
+    a = s("S", 8, member)
+    b = s("Other", 8, m(0, "next", "int64_t", 8))
+    with pytest.raises(MergeError, match="the type of next in S cannot be renamed"):
+        merge_structs([a, b], name="LongerName")
+    # Comparison keys may still be cut: they are never stored.
+    key = alias_member(member, {"S": "LongerName"}, clip=True)
+    assert len(key.type_str) == MAX_TYPE_TEXT_LENGTH and key.type_str.endswith("...")
+    # A rename that keeps the text within the limit merges as before.
+    merged, _conflicts = merge_structs([a, s("T", 8, Member(0, "next", "T*" + long_text[2:], 8))], name="S")
+    assert merged.members[0].type_str == long_text
+

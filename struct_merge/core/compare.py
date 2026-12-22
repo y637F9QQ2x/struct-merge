@@ -99,8 +99,11 @@ class CompareResult:
     members of b)``; their expanded members are compared like any other members
     (they appear in ``matching`` or as ``name`` conflicts), exactly as a merge
     treats them. Padding members are ignored. ``truncated`` is set when a limit
-    stopped the comparison early. ``same_bases`` is False when the base structures
-    differ.
+    stopped the comparison early; ``unexamined`` then counts the members (of both
+    structures) that the overlap scan did not reach: they are in neither
+    ``a_only`` nor ``b_only``, since another member may touch them. ``conflicts``
+    then lists at least the differences found. ``same_bases`` is False when the
+    base structures differ.
     """
 
     matching: list = field(default_factory=list)
@@ -110,6 +113,7 @@ class CompareResult:
     truncated: bool = False
     same_bases: bool = True
     equivalent: list = field(default_factory=list)
+    unexamined: int = 0
 
     @property
     def identical(self) -> bool:
@@ -156,7 +160,7 @@ class _Item:
 
 def _items(struct: StructDef, aliases: dict) -> list:
     members = struct.data_members
-    return [_Item(member, alias_member(member, aliases), index) for index, member in enumerate(members)]
+    return [_Item(member, alias_member(member, aliases, clip=True), index) for index, member in enumerate(members)]
 
 
 def compare_structs(a: StructDef, b: StructDef, canon: Optional[TypeCanon] = None) -> CompareResult:
@@ -204,14 +208,16 @@ def compare_structs(a: StructDef, b: StructDef, canon: Optional[TypeCanon] = Non
             conflicts.append(MergeConflict(x.member.offset, x.member, y.member, UNRESOLVED, CONFLICT_TYPE, 0, 1))
 
     truncated = False
+    stopped_at: Optional[int] = None
     touched_left: set[int] = set()
     touched_right: set[int] = set()
     if not (a.is_union or b.is_union):
         overlaps: list[MergeConflict] = []
         links: list[tuple[int, int]] = []
-        truncated = _overlap_conflicts(
+        stopped_at = _overlap_conflicts(
             left, right, pair_set, paired_left, paired_right, overlaps, touched_left, touched_right, links
         )
+        truncated = stopped_at is not None
         if not truncated:
             overlaps = _settle_flat_overlaps(
                 left, right, links, overlaps, (paired_left, paired_right), aliases, canon,
@@ -221,6 +227,14 @@ def compare_structs(a: StructDef, b: StructDef, canon: Optional[TypeCanon] = Non
 
     a_only = [x.member for x in left if x.index not in paired_left and x.index not in touched_left]
     b_only = [y.member for y in right if y.index not in paired_right and y.index not in touched_right]
+    unexamined = 0
+    if stopped_at is not None:
+        # Every member that ends at or before the bit where the scan stopped was compared with
+        # every member it overlaps; one that ends later may be touched by a member never reached.
+        examined_a = [member for member in a_only if _bit_stop(member) <= stopped_at]
+        examined_b = [member for member in b_only if _bit_stop(member) <= stopped_at]
+        unexamined = len(a_only) - len(examined_a) + len(b_only) - len(examined_b)
+        a_only, b_only = examined_a, examined_b
     conflicts.sort(
         key=lambda c: (c.offset, c.member_a.offset, c.member_b.offset, c.member_a.name, c.member_b.name, c.kind)
     )
@@ -231,7 +245,12 @@ def compare_structs(a: StructDef, b: StructDef, canon: Optional[TypeCanon] = Non
     equivalent.sort(key=lambda pair: (pair[0][0].bit_start, pair[1][0].bit_start))
     bases_a = [(aliases.get(x.name, x.name), x.offset, x.width) for x in a.bases]
     bases_b = [(aliases.get(x.name, x.name), x.offset, x.width) for x in b.bases]
-    return CompareResult(matching, conflicts, a_only, b_only, truncated, bases_a == bases_b, equivalent)
+    return CompareResult(matching, conflicts, a_only, b_only, truncated, bases_a == bases_b, equivalent, unexamined)
+
+
+def _bit_stop(member: Member) -> int:
+    """The end bit :class:`_Item` uses for ``member`` (zero-size members occupy their offset's byte)."""
+    return member.bit_start + 8 if member.size == 0 else member.bit_end
 
 
 def _same_flat(left: list, right: list, canon: TypeCanon) -> bool:
@@ -245,10 +264,10 @@ def _compare_flat(left: list, right: list, aliases: dict, canon: TypeCanon, matc
     """Pair the expanded members of ``left`` and ``right`` (equal flat keys) and compare their names."""
     queues: dict[tuple, deque] = {}
     for leaf in flat_members([y.member for y in right]):
-        queues.setdefault(shape_key(alias_member(leaf, aliases), canon), deque()).append(leaf)
+        queues.setdefault(shape_key(alias_member(leaf, aliases, clip=True), canon), deque()).append(leaf)
     for leaf in flat_members([x.member for x in left]):
         # The flat keys are equal, so every expanded member has a partner of the same shape.
-        other = queues[shape_key(alias_member(leaf, aliases), canon)].popleft()
+        other = queues[shape_key(alias_member(leaf, aliases, clip=True), canon)].popleft()
         if leaf.name == other.name:
             matching.append((leaf, other))
         else:
@@ -318,12 +337,14 @@ def _overlap_conflicts(
     touched_left: set,
     touched_right: set,
     links: list,
-) -> bool:
-    """Record ``layout`` conflicts for overlapping members; True when a limit was hit.
+) -> Optional[int]:
+    """Record ``layout`` conflicts for overlapping members; the bit where a limit stopped the scan, else None.
 
     Overlap is decided bit by bit, so bit fields in disjoint bits of one byte do
     not conflict. ``links`` receives the item indices ``(left, right)`` of every
-    recorded conflict, in the same order.
+    recorded conflict, in the same order. When a limit is hit, every member that
+    ends at or before the returned bit has been checked against all members it
+    overlaps (they all start before it, so they were reached).
     """
     events = sorted(
         [(item.start, 0, item.index) for item in left] + [(item.start, 1, item.index) for item in right]
@@ -339,7 +360,7 @@ def _overlap_conflicts(
         for _, other_index in active[1 - side]:
             checks += 1
             if checks > MAX_COMPARE_PAIR_CHECKS:
-                return True
+                return start
             li, ri = (index, other_index) if side == 0 else (other_index, index)
             if (li, ri) in pair_set or (li in paired_left and ri in paired_right):
                 continue
@@ -352,9 +373,9 @@ def _overlap_conflicts(
             touched_right.add(ri)
             found += 1
             if found > MAX_COMPARE_CONFLICTS:
-                return True
+                return start
         heapq.heappush(active[side], (item.stop, index))
-    return False
+    return None
 
 
 # ----------------------------------------------------------- duplicate groups
@@ -490,7 +511,7 @@ def duplicate_classes(
                 # References to listed structures are compared by class below, not by name.
                 mapping = {name: _REF for name in _member_refs(member, names)}
                 mapping[struct.name] = _SELF
-                keys.append(identity_key(alias_member(member, mapping), canon))
+                keys.append(identity_key(alias_member(member, mapping, clip=True), canon))
             bases = tuple(sorted((b.offset, b.width) for b in struct.bases))
             initial[struct.name] = (struct.size, struct.is_union, tuple(keys), bases)
         else:
@@ -782,7 +803,7 @@ class _Profile:
                 place = self.places.get(key)
                 if place is None:
                     place = self.places[key] = _Place()
-                place.add(member, alias_member(member, aliases), canon)
+                place.add(member, alias_member(member, aliases, clip=True), canon)
                 if key not in seen:
                     seen.add(key)
                     place.count += 1

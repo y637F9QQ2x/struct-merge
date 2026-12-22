@@ -25,6 +25,13 @@ others at the kept structure before removing them.
   merge is one undo step.
 - Records each merge, with its time, in the database metadata.
 
+## Installation
+
+Install it from the Extension Manager (`Plugins > Manage Extensions`), or clone (or
+copy) this repository into the Binary Ninja user plugin folder (`Plugins > Open
+Plugin Folder...`) and restart Binary Ninja. It needs Binary Ninja build 10601 or
+later with Python 3 and no other packages.
+
 ## Usage
 
 All commands are in the **Plugins > Struct Merge** menu.
@@ -239,7 +246,8 @@ Each merge adds an entry (time, kept structure, merged structures, policy, size,
 member, conflict, reconciled-difference and retyped-place counts, removed types) to
 the database metadata under `struct_merge.state`. Entries written by earlier
 versions have no reconciled count and counted every difference as a conflict. The
-newest 1000 entries are kept (fewer when they would take more than 4 MiB). The
+newest 1000 entries are kept (fewer when they would take more than 4 MiB); when
+older entries are dropped, the log and the merge report say how many. The
 history is a log: undoing a merge does not remove its entry. A damaged history is
 reported and replaced by the next merge; a history written by a newer version of
 Struct Merge is left unchanged, and merges are not recorded in it.

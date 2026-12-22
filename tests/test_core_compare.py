@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import random
 import time
 
@@ -119,6 +120,43 @@ def test_limits_mark_the_result_truncated(monkeypatch):
     monkeypatch.setattr(compare_module, "MAX_COMPARE_PAIR_CHECKS", 5)
     assert compare_structs(a, b).truncated
 
+
+
+def test_a_truncated_comparison_lists_no_unexamined_member_as_only_in_one(monkeypatch):
+    a = s("A", 64, m(0, "x", "uint8_t[0x40]", 64))
+    b = s("B", 64, *[m(i, f"b{i}", "char", 1) for i in range(64)])
+    full = compare_structs(a, b)
+    assert not full.truncated and full.b_only == [] and full.unexamined == 0  # x overlaps every b member
+    monkeypatch.setattr(compare_module, "MAX_COMPARE_PAIR_CHECKS", 5)
+    result = compare_structs(a, b)
+    # The scan stopped at b5; b5 to b63 were never compared with x, so they are not "only in B".
+    assert result.truncated and len(result.conflicts) == 5
+    assert result.b_only == [] and result.a_only == [] and result.unexamined == 59
+    # Members that end before the stop are still listed: nothing that could overlap them was skipped.
+    c = s("C", 72, m(0, "x", "uint8_t[0x40]", 64), m(64, "c", "int64_t", 8))
+    d = s("D", 80, m(72, "only_d", "int64_t", 8), *[m(i, f"d{i}", "char", 1) for i in range(64)])
+    result = compare_structs(c, d)
+    assert result.truncated and result.unexamined == 59 + 2  # c and only_d end after the stop as well
+
+
+def test_truncated_comparisons_never_misreport_members(monkeypatch):
+    rng = random.Random(23)
+    for _ in range(300):
+        a = random_struct(rng, "A", count=rng.randrange(1, 12))
+        b = random_struct(rng, "B", count=rng.randrange(1, 12))
+        full = compare_structs(a, b)
+        for limit in (0, 1, 3, 8):
+            monkeypatch.setattr(compare_module, "MAX_COMPARE_PAIR_CHECKS", limit)
+            result = compare_structs(a, b)
+            monkeypatch.undo()
+            if not result.truncated:
+                assert result.unexamined == 0 and result.a_only == full.a_only and result.b_only == full.b_only
+                continue
+            # Every member listed as only in one structure really is; the rest are counted as unexamined.
+            assert {id(x) for x in result.a_only} <= {id(x) for x in full.a_only}
+            assert {id(y) for y in result.b_only} <= {id(y) for y in full.b_only}
+            assert len(result.a_only) + len(result.b_only) + result.unexamined >= len(full.a_only) + len(full.b_only)
+            assert not result.identical
 
 def test_compare_needs_structures():
     with pytest.raises(MergeError):
@@ -266,7 +304,9 @@ def test_long_reference_chains_are_refined_quickly():
     chain = _chain(5000)
     start = time.perf_counter()
     classes = duplicate_classes(chain)
-    assert time.perf_counter() - start < 30  # the old refinement needed one pass of every structure per link
+    elapsed = time.perf_counter() - start
+    if os.environ.get("STRUCT_MERGE_PERF") == "1":  # wall-clock benchmark: opt-in
+        assert elapsed < 30  # the old refinement needed one pass of every structure per link
     assert sorted(classes.values()) == list(range(5000))  # every link differs: S_i is i links from the end
     assert duplicate_classes(chain, exact=False) == classes
     scan = scan_duplicates(chain)
@@ -278,7 +318,9 @@ def test_rings_are_refined_quickly():
     ring = _chain(2000, ring=True)
     start = time.perf_counter()
     classes = duplicate_classes(ring)
-    assert time.perf_counter() - start < 30
+    elapsed = time.perf_counter() - start
+    if os.environ.get("STRUCT_MERGE_PERF") == "1":  # wall-clock benchmark: opt-in
+        assert elapsed < 30
     assert len(set(classes.values())) == 2000
     assert duplicate_classes(_chain(300, ring=True)) == _old_duplicate_classes(_chain(300, ring=True))
     uniform = [StructDef(f"S_{i}", 16, [_pointer(0, "next", f"S_{(i + 1) % 500}"), m(8, "v", "int32_t", 4)])

@@ -367,11 +367,19 @@ def compare_report(a: StructDef, b: StructDef, result: CompareResult) -> Documen
         doc.paragraph(
             f"The base structures differ: {_bases_text(a)} in {a.name}, {_bases_text(b)} in {b.name}."
         )
+    at_least = "at least " if result.truncated else ""
     if result.truncated:
         doc.paragraph("The comparison stopped early because a limit was reached; the lists are incomplete.")
-    doc.heading(f"Matching members ({matching})")
+        if result.unexamined:
+            one = result.unexamined == 1
+            doc.paragraph(
+                f"{_plural(result.unexamined, 'member')} {'was' if one else 'were'} not examined and "
+                f"{'is' if one else 'are'} not listed as only in one structure: another member may overlap "
+                f"{'it' if one else 'them'}."
+            )
+    doc.heading(f"Matching members ({at_least}{matching})")
     doc.table(["Offset", "Size", "Name", "Type"], [_member_cells(x) for x, _ in result.matching])
-    doc.heading(f"Differences ({len(result.conflicts)})")
+    doc.heading(f"Differences ({at_least}{len(result.conflicts)})")
     if result.conflicts:
         doc.paragraph(
             "name: same place and type, different names. type: same place, different types. "
@@ -388,9 +396,9 @@ def compare_report(a: StructDef, b: StructDef, result: CompareResult) -> Documen
         rows = [[_hex(min(m.offset for m in left)), "; ".join(_member_text(m) for m in left),
                  "; ".join(_member_text(m) for m in right)] for left, right in result.equivalent]
         doc.table(["Offset", a.name, b.name], rows)
-    doc.heading(f"Only in {a.name} ({len(result.a_only)})")
+    doc.heading(f"Only in {a.name} ({at_least}{len(result.a_only)})")
     doc.table(["Offset", "Size", "Name", "Type"], [_member_cells(m) for m in result.a_only])
-    doc.heading(f"Only in {b.name} ({len(result.b_only)})")
+    doc.heading(f"Only in {b.name} ({at_least}{len(result.b_only)})")
     doc.table(["Offset", "Size", "Name", "Type"], [_member_cells(m) for m in result.b_only])
     return doc
 

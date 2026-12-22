@@ -607,7 +607,7 @@ def _site(
         return None
     if display:
         old_text = display
-        new_text = replace_type_names(display, mapping)
+        new_text = replace_type_names(display, mapping, clip=True)  # report text only
     else:
         old_text = render(expr)
         new_text = render(substitute(expr, mapping))
@@ -662,7 +662,8 @@ def _target_type(merged: StructDef, mapping: dict) -> NamedType:
 
 def _redisplay(definition: TypeExpr, mapping: dict) -> TypeExpr:
     fields = [
-        Field(f.name, f.offset, f.type, replace_type_names(f.display, mapping), f.base) for f in definition.fields
+        Field(f.name, f.offset, f.type, replace_type_names(f.display, mapping, clip=True), f.base)
+        for f in definition.fields
     ]
     if definition.kind == KIND_UNION:
         return TypeExpr.union(fields, definition.width)
@@ -683,7 +684,7 @@ def rewrite_usages(usages: Iterable[Usage], plan: RewritePlan) -> list:
                 usage.location,
                 usage.key,
                 substitute(usage.type, mapping),
-                replace_type_names(usage.display, mapping),
+                replace_type_names(usage.display, mapping, clip=True),
                 usage.address,
                 usage.room,
                 usage.neighbor,

@@ -582,6 +582,10 @@ def _tick(index: int, total: int, progress: Optional[Callable], cancelled: Optio
         progress(index, total)
 
 
+def _no_tick(index: int, total: int) -> None:
+    """The ``tick`` of an apply phase that reports no progress and cannot be cancelled."""
+
+
 # ----------------------------------------------------------------- snapshot
 
 
@@ -1080,6 +1084,8 @@ def apply_merge(
     remove_old: bool = True,
     extra: Iterable = (),
     keep_reasons: Iterable[str] = (),
+    progress: Optional[Callable[[int, int], None]] = None,
+    cancelled: Optional[Callable[[], bool]] = None,
 ) -> ApplyResult:
     """Write the merged structures, retype every planned site and remove the old types.
 
@@ -1090,12 +1096,20 @@ def apply_merge(
     says why. All changes happen in one undoable transaction; when anything fails
     (including a source structure that changed since the snapshot) the transaction
     is reverted and the error is raised.
+
+    ``progress(done, total)`` is called as each phase (retyping and the final
+    check) walks its places; when ``cancelled()`` returns true, ``Cancelled`` is
+    raised inside the transaction, which reverts every change made so far.
     """
     if merged.name != plan.target:
         raise AdapterError("the plan does not belong to the merged structure")
     units = [(list(source_names), merged)] + [(list(names), struct) for names, struct in extra]
     result = ApplyResult()
     mapping = plan.mapping
+
+    def tick(index: int, total: int) -> None:
+        _tick(index, total, progress, cancelled)
+
     with _transaction(bv):
         _check_unchanged(bv, snapshot, units)
         refs = {}
@@ -1116,16 +1130,16 @@ def apply_merge(
             # A base structure that is merged away (a referenced duplicate) names its target instead.
             defined[struct.name] = writer.replace_bases(builder.immutable_copy())
             bv.define_user_type(qname, defined[struct.name])
-        _follow_new_type_ids(bv, snapshot, plan, scan, writer, defined, result)
-        _apply_named_sites(bv, snapshot, plan, writer, result)
-        _apply_data_vars(bv, plan, scan, writer, result)
-        _apply_functions(plan, scan, writer, result)
+        _follow_new_type_ids(bv, snapshot, plan, scan, writer, defined, result, tick)
+        _apply_named_sites(bv, snapshot, plan, writer, result, tick)
+        _apply_data_vars(bv, plan, scan, writer, result, tick)
+        _apply_functions(plan, scan, writer, result, tick)
         if remove_old and plan.removals:
             reasons = list(keep_reasons)
             if not reasons and result.skipped:
                 reasons.append(f"{len(result.skipped)} place(s) that refer to them could not be retyped")
             if not reasons:
-                leftovers = _leftovers(bv, set(plan.removals), scan)
+                leftovers = _leftovers(bv, set(plan.removals), scan, tick)
                 if leftovers:
                     shown = ", ".join(leftovers[:5]) + (" ..." if len(leftovers) > 5 else "")
                     reasons.append(f"{len(leftovers)} place(s) still refer to them ({shown})")
@@ -1163,7 +1177,7 @@ def _check_unchanged(bv: Any, snapshot: Snapshot, units: list) -> None:
 
 
 def _follow_new_type_ids(bv: Any, snapshot: Snapshot, plan: RewritePlan, scan: UsageScan, writer: _Writer,
-                         defined: dict, result: ApplyResult) -> None:
+                         defined: dict, result: ApplyResult, tick: Callable[[int, int], None] = _no_tick) -> None:
     """Keep references valid when defining a user type gave a kept structure a new type id.
 
     This happens when a kept structure was an auto-defined type. Every reference
@@ -1183,7 +1197,9 @@ def _follow_new_type_ids(bv: Any, snapshot: Snapshot, plan: RewritePlan, scan: U
         if fixed != t:
             bv.define_user_type(snapshot.qname(target), fixed)
     moved = {name_text(current.name) for _, current in writer.moves}
-    for named in snapshot.graph:
+    graph = list(snapshot.graph)
+    for index, named in enumerate(graph):
+        tick(index, len(graph))
         if named.name in defined or named.name in writer.old:
             continue
         if not any(ref.name in moved for ref in references(named.definition)):
@@ -1196,7 +1212,8 @@ def _follow_new_type_ids(bv: Any, snapshot: Snapshot, plan: RewritePlan, scan: U
         if fixed != current_type:
             bv.define_user_type(qname, fixed)
             result.followed += 1
-    for kind, obj in scan.follow:
+    for index, (kind, obj) in enumerate(scan.follow):
+        tick(index, len(scan.follow))
         if _follow_object(bv, kind, obj, writer):
             result.followed += 1
     if not scan.variables:
@@ -1248,13 +1265,15 @@ def _count(result: ApplyResult, kind: str, amount: int = 1) -> None:
     result.retyped[kind] = result.retyped.get(kind, 0) + amount
 
 
-def _apply_named_sites(bv: Any, snapshot: Snapshot, plan: RewritePlan, writer: _Writer, result: ApplyResult) -> None:
+def _apply_named_sites(bv: Any, snapshot: Snapshot, plan: RewritePlan, writer: _Writer, result: ApplyResult,
+                       tick: Callable[[int, int], None] = _no_tick) -> None:
     targets = {target for target, _ in plan.units} or {plan.target}
     owners: dict[str, list] = {}
     for site in plan.sites:
         if site.kind in (SITE_MEMBER, SITE_BASE, SITE_TYPEDEF) and site.owner not in targets:
             owners.setdefault(site.owner, []).append(site)
-    for owner, sites in owners.items():
+    for index, (owner, sites) in enumerate(owners.items()):
+        tick(index, len(owners))
         qname = snapshot.qname(owner)
         current = bv.get_type_by_name(qname)
         if current is None:
@@ -1271,8 +1290,11 @@ def _apply_named_sites(bv: Any, snapshot: Snapshot, plan: RewritePlan, writer: _
             _count(result, site.kind)
 
 
-def _apply_data_vars(bv: Any, plan: RewritePlan, scan: UsageScan, writer: _Writer, result: ApplyResult) -> None:
-    for site in plan.sites_of(SITE_DATA_VAR):
+def _apply_data_vars(bv: Any, plan: RewritePlan, scan: UsageScan, writer: _Writer, result: ApplyResult,
+                     tick: Callable[[int, int], None] = _no_tick) -> None:
+    sites = list(plan.sites_of(SITE_DATA_VAR))
+    for index, site in enumerate(sites):
+        tick(index, len(sites))
         addr = scan.objects.get(site.key)
         variable = bv.get_data_var_at(addr) if addr is not None else None
         if variable is None:
@@ -1287,12 +1309,14 @@ def _apply_data_vars(bv: Any, plan: RewritePlan, scan: UsageScan, writer: _Write
         _count(result, SITE_DATA_VAR)
 
 
-def _apply_functions(plan: RewritePlan, scan: UsageScan, writer: _Writer, result: ApplyResult) -> None:
+def _apply_functions(plan: RewritePlan, scan: UsageScan, writer: _Writer, result: ApplyResult,
+                     tick: Callable[[int, int], None] = _no_tick) -> None:
     by_function: dict[int, list] = {}
     for site in plan.sites:
         if site.kind in (SITE_RETURN, SITE_PARAMETER):
             by_function.setdefault(site.key[1], []).append(site)
-    for index, sites in by_function.items():
+    for step, (index, sites) in enumerate(by_function.items()):
+        tick(step, len(by_function))
         func = scan.objects.get(("function", index))
         if func is None:
             result.skipped.append(f"{sites[0].owner}: the function is not known")
@@ -1305,7 +1329,9 @@ def _apply_functions(plan: RewritePlan, scan: UsageScan, writer: _Writer, result
         func.set_user_type(new)
         for site in sites:
             _count(result, site.kind)
-    for site in plan.sites_of(SITE_CALL):
+    calls = list(plan.sites_of(SITE_CALL))
+    for step, site in enumerate(calls):
+        tick(step, len(calls))
         found = scan.objects.get(site.key)
         if found is None:
             result.skipped.append(f"{site.owner} {site.location}: the call site is not known")
@@ -1321,7 +1347,9 @@ def _apply_functions(plan: RewritePlan, scan: UsageScan, writer: _Writer, result
             continue
         func.set_call_type_adjustment(addr, new, arch)
         _count(result, SITE_CALL)
-    for site in plan.sites_of(SITE_VARIABLE):
+    variables = list(plan.sites_of(SITE_VARIABLE))
+    for step, site in enumerate(variables):
+        tick(step, len(variables))
         found = scan.objects.get(site.key)
         if found is None:
             result.skipped.append(f"{site.owner} {site.location}: the variable is not known")
@@ -1339,7 +1367,7 @@ def _apply_functions(plan: RewritePlan, scan: UsageScan, writer: _Writer, result
         _count(result, SITE_VARIABLE)
 
 
-def _leftovers(bv: Any, old: set, scan: UsageScan) -> list:
+def _leftovers(bv: Any, old: set, scan: UsageScan, tick: Callable[[int, int], None] = _no_tick) -> list:
     """Places that still refer to ``old`` after the rewrite (types, data variables, prototypes,
     and the call sites and variables of the functions the scan found)."""
     found: list[str] = []
@@ -1354,7 +1382,9 @@ def _leftovers(bv: Any, old: set, scan: UsageScan) -> list:
         except Exception:  # what cannot be examined may still refer to them
             found.append(f"{label} (could not be examined)")
 
-    for qname, t in _type_items(bv):
+    types = _type_items(bv)
+    for index, (qname, t) in enumerate(types):
+        tick(index, len(types))
         name = name_text(qname)
         if name not in old:
             check(f"the type {name}", lambda t=t: t)
@@ -1363,11 +1393,16 @@ def _leftovers(bv: Any, old: set, scan: UsageScan) -> list:
         functions = list(bv.functions)
     except Exception as exc:
         return found + [f"the view could not be examined: {exc}"]
-    for addr in sorted(data_vars):
+    addresses = sorted(data_vars)
+    for index, addr in enumerate(addresses):
+        tick(index, len(addresses))
         check(f"the data variable at {addr:#x}", lambda addr=addr: data_vars[addr].type)
-    for func in functions:
+    for index, func in enumerate(functions):
+        tick(index, len(functions))
         check(f"the function {_function_label(func)}", lambda func=func: func.type)
-    for obj in scan.objects.values():
+    objects = list(scan.objects.values())
+    for index, obj in enumerate(objects):
+        tick(index, len(objects))
         if isinstance(obj, tuple) and len(obj) == 3:
             func, addr, arch = obj
             check(f"the call at {addr:#x}", lambda func=func, addr=addr, arch=arch: func.get_call_type_adjustment(addr, arch))

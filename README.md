@@ -91,6 +91,8 @@ A merge runs as a cancellable background task:
 
 The confirmation can be turned off; then the merge is applied at once (unless the
 preview finds layout problems) and the result report is shown afterwards.
+Writing the merge also shows progress; cancelling it then reverts every change made
+so far and records nothing in the merge history.
 
 ## How structures are merged
 

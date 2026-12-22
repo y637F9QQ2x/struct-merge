@@ -407,6 +407,74 @@ def test_apply_merge_reverts_everything_on_failure():
     assert view.transactions == ["begin", "revert"] and view.analysis_updates == 0
 
 
+def _apply_state(sample):
+    view = sample.view
+    return (
+        {str(k): v for k, v in view.types.items()},
+        {a: v.type for a, v in view.data_vars.items()},
+        sample.make.type,
+        sample.use.get_variable_by_name("local1").type,
+    )
+
+
+def test_apply_merge_reports_progress_and_polls_cancel_in_every_phase():
+    names = ["Node", "struct_2", "struct_7"]
+    plain = sample_view()
+    snapshot, merged, _, scan, plan = plan_for(plain, names)
+    expected = adapter.apply_merge(plain.view, snapshot, names, merged, plan, scan)
+    sample = sample_view()
+    snapshot, merged, _, scan, plan = plan_for(sample, names)
+    reported, polls = [], []
+    result = adapter.apply_merge(sample.view, snapshot, names, merged, plan, scan,
+                                 progress=lambda done, total: reported.append((done, total)),
+                                 cancelled=lambda: polls.append(1) and False)
+    # The callbacks change nothing about the result.
+    assert result.retyped == expected.retyped and result.kept == expected.kept == []
+    assert result.skipped == expected.skipped and result.unchanged == expected.unchanged
+    assert repr(_apply_state(sample)) == repr(_apply_state(plain))  # two views: compare the rendered types
+    assert sample.view.get_type_by_name("struct_2") is None and sample.view.get_type_by_name("struct_7") is None
+    assert sample.view.transactions == ["begin", "commit"]
+    # Retyping and the final check (types, data variables, functions, scanned places) each report.
+    assert len(reported) >= 5 and len(polls) == len(reported)
+    assert all(0 <= done < total for done, total in reported)
+    types_total = len(list(sample.view.types.items()))
+    assert any(total >= types_total for _, total in reported)  # the final check walks every type
+
+
+def test_cancelling_the_apply_in_any_phase_reverts_everything():
+    names = ["Node", "struct_2", "struct_7"]
+    probe = sample_view()
+    snapshot, merged, _, scan, plan = plan_for(probe, names)
+    polls = []
+    adapter.apply_merge(probe.view, snapshot, names, merged, plan, scan, cancelled=lambda: polls.append(1) and False)
+    assert len(polls) >= 5
+    for stop_at in range(1, len(polls) + 1):
+        sample = sample_view()
+        snapshot, merged, _, scan, plan = plan_for(sample, names)
+        before = _apply_state(sample)
+        calls = []
+
+        def cancelled():
+            calls.append(1)
+            return len(calls) >= stop_at
+
+        reported = []
+        with pytest.raises(adapter.Cancelled):
+            adapter.apply_merge(sample.view, snapshot, names, merged, plan, scan,
+                                progress=lambda done, total: reported.append(done), cancelled=cancelled)
+        assert len(calls) == stop_at and len(reported) == stop_at - 1
+        assert _apply_state(sample) == before
+        assert sample.view.transactions == ["begin", "revert"] and sample.view.analysis_updates == 0
+
+
+def test_apply_merge_ticks_every_64_places():
+    ticks = []
+    for index in range(130):
+        adapter._tick(index, 130, lambda done, total: ticks.append(done), None)
+    assert ticks == [0, 64, 128]
+    assert adapter._no_tick(0, 1) is None
+
+
 def test_apply_merge_counts_unchanged_and_skipped_places():
     sample = sample_view()
     view = sample.view

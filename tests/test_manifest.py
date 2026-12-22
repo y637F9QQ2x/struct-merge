@@ -29,7 +29,7 @@ REQUIRED = {
 }
 VERSION_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 ALLOWED_TYPES = {"core", "ui", "architecture", "binaryview", "helper", "sync"}
-FORBIDDEN_NAME_WORDS = ("binary ninja", "binja", "plugin", "extension")
+FORBIDDEN_NAME_WORDS = ("binary ninja", "binaryninja", "binja", "plugin", "extension")
 PLATFORMS = ["Darwin", "Linux", "Windows"]
 
 LICENSE_TEXT = """MIT License

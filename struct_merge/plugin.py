@@ -785,6 +785,8 @@ def _apply(job: _Job, bv: Any, outcome: _Outcome, request: _Request) -> None:
         remove_old=outcome.remove_old,
         extra=[(unit.names, unit.merged) for unit in outcome.units[1:]],
         keep_reasons=outcome.plan.keep_reasons,
+        progress=job.reporter("applying"),
+        cancelled=job.is_cancelled,
     )
     _drop_preview(bv)
     dropped = _record(bv, outcome, result)

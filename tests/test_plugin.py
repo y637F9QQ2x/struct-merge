@@ -687,6 +687,60 @@ def test_job_start_failure_releases_the_lock(monkeypatch):
     assert not adapter.session_lock(sample.view).locked()
 
 
+def test_cancelling_while_applying_reverts_and_records_nothing(monkeypatch):
+    sample = sample_view()
+    original_step = plugin._Job.step
+    progress = []
+
+    def step(self, text):
+        original_step(self, text)
+        if text == "applying":
+            self.cancel()  # the user presses Cancel while the merge is written
+
+    def reporter(self, text):
+        report = original_reporter(self, text)
+
+        def record(done, total):
+            progress.append(text)
+            report(done, total)
+
+        return record
+
+    original_reporter = plugin._Job.reporter
+    monkeypatch.setattr(plugin._Job, "step", step)
+    monkeypatch.setattr(plugin._Job, "reporter", reporter)
+    choose_node_struct_7_struct_2()
+    plugin.merge_structures(sample.view)
+    assert sample.view.get_type_by_name("struct_2") is not None
+    assert sample.view.get_type_by_name("struct_7") is not None
+    assert sample.view.transactions == ["begin", "revert"]
+    assert adapter.HISTORY_KEY not in sample.view.metadata_store
+    assert bn.logged("info", "Merge Structures: cancelled") and errors() == []
+    assert "applying" not in progress  # cancelled at the first poll, before any progress
+    assert not adapter.session_lock(sample.view).locked()
+
+
+def test_applying_reports_progress(monkeypatch):
+    sample = sample_view()
+    labels = []
+    original_reporter = plugin._Job.reporter
+
+    def reporter(self, text):
+        report = original_reporter(self, text)
+
+        def record(done, total):
+            labels.append(text)
+            report(done, total)
+
+        return record
+
+    monkeypatch.setattr(plugin._Job, "reporter", reporter)
+    choose_node_struct_7_struct_2()
+    plugin.merge_structures(sample.view)
+    assert sample.view.get_type_by_name("struct_2") is None
+    assert "applying" in labels
+
+
 def test_history_failures_do_not_undo_the_merge(monkeypatch):
     sample = sample_view()
 

@@ -775,6 +775,7 @@ def _apply(job: _Job, bv: Any, outcome: _Outcome, request: _Request) -> None:
         raise adapter.Cancelled("cancelled")
     job.step("applying")
     primary = outcome.primary
+    report = job.reporter("applying")
     result = adapter.apply_merge(
         bv,
         outcome.snapshot,
@@ -785,9 +786,10 @@ def _apply(job: _Job, bv: Any, outcome: _Outcome, request: _Request) -> None:
         remove_old=outcome.remove_old,
         extra=[(unit.names, unit.merged) for unit in outcome.units[1:]],
         keep_reasons=outcome.plan.keep_reasons,
-        progress=job.reporter("applying"),
+        progress=report,
         cancelled=job.is_cancelled,
     )
+    report(1, 1)  # skipped or empty phases leave part of the count unused
     _drop_preview(bv)
     dropped = _record(bv, outcome, result)
     doc = _merge_doc(outcome, result)

@@ -741,6 +741,29 @@ def test_applying_reports_progress(monkeypatch):
     assert "applying" in labels
 
 
+def test_applying_progress_only_grows_and_ends_at_100_percent(monkeypatch):
+    sample = sample_view()
+    shown = []
+    original_reporter = plugin._Job.reporter
+
+    def reporter(self, text):
+        report = original_reporter(self, text)
+
+        def record(done, total):
+            report(done, total)
+            if text == "applying":
+                shown.append(int(self.progress.rsplit("(", 1)[1].rstrip("%)")))
+
+        return record
+
+    monkeypatch.setattr(plugin._Job, "reporter", reporter)
+    choose_node_struct_7_struct_2()
+    plugin.merge_structures(sample.view)
+    assert sample.view.get_type_by_name("struct_2") is None
+    assert len(shown) >= 3 and shown == sorted(shown)  # never drops back to 0 % between phases
+    assert shown[0] == 0 and shown[-1] == 100
+
+
 def test_history_failures_do_not_undo_the_merge(monkeypatch):
     sample = sample_view()
 

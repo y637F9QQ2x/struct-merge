@@ -586,6 +586,41 @@ def _no_tick(index: int, total: int) -> None:
     """The ``tick`` of an apply phase that reports no progress and cannot be cancelled."""
 
 
+# The loops that walk places while a merge is applied: the type graph and the
+# scanned places when type ids moved, named sites, data variables, prototypes,
+# call sites, variables, and the final check's types, data variables, functions
+# and scanned places.
+_APPLY_PHASES = 11
+_PHASE_SCALE = 1000
+
+
+class _ApplyProgress:
+    """The ``tick`` of :func:`apply_merge`: one overall count across all apply phases.
+
+    Every phase loop ticks ``(index, len(items))`` with ``index`` counting from 0,
+    so a tick at index 0 starts the next phase. Each phase takes an equal share of
+    ``_APPLY_PHASES * _PHASE_SCALE``, so the reported count only grows; a phase
+    that has nothing to walk (or is skipped) leaves its share unused.
+    """
+
+    __slots__ = ("progress", "cancelled", "phase")
+
+    def __init__(self, progress: Optional[Callable[[int, int], None]],
+                 cancelled: Optional[Callable[[], bool]]) -> None:
+        self.progress = progress
+        self.cancelled = cancelled
+        self.phase = -1
+
+    def __call__(self, index: int, total: int) -> None:
+        if index == 0:
+            self.phase = min(self.phase + 1, _APPLY_PHASES - 1)
+        _tick(index, total, self._report if self.progress is not None else None, self.cancelled)
+
+    def _report(self, index: int, total: int) -> None:
+        done = self.phase * _PHASE_SCALE + index * _PHASE_SCALE // max(total, 1)
+        self.progress(done, _APPLY_PHASES * _PHASE_SCALE)
+
+
 # ----------------------------------------------------------------- snapshot
 
 
@@ -1098,8 +1133,9 @@ def apply_merge(
     is reverted and the error is raised.
 
     ``progress(done, total)`` is called as each phase (retyping and the final
-    check) walks its places; when ``cancelled()`` returns true, ``Cancelled`` is
-    raised inside the transaction, which reverts every change made so far.
+    check) walks its places, with one overall count that never goes back; when
+    ``cancelled()`` returns true, ``Cancelled`` is raised inside the transaction,
+    which reverts every change made so far.
     """
     if merged.name != plan.target:
         raise AdapterError("the plan does not belong to the merged structure")
@@ -1107,8 +1143,7 @@ def apply_merge(
     result = ApplyResult()
     mapping = plan.mapping
 
-    def tick(index: int, total: int) -> None:
-        _tick(index, total, progress, cancelled)
+    tick = _ApplyProgress(progress, cancelled)
 
     with _transaction(bv):
         _check_unchanged(bv, snapshot, units)

@@ -467,6 +467,38 @@ def test_cancelling_the_apply_in_any_phase_reverts_everything():
         assert sample.view.transactions == ["begin", "revert"] and sample.view.analysis_updates == 0
 
 
+def test_apply_merge_progress_is_one_overall_count_that_never_goes_back():
+    names = ["Node", "struct_2", "struct_7"]
+    sample = sample_view()
+    snapshot, merged, _, scan, plan = plan_for(sample, names)
+    reported = []
+    adapter.apply_merge(sample.view, snapshot, names, merged, plan, scan,
+                        progress=lambda done, total: reported.append((done, total)))
+    assert len(reported) >= 5
+    assert len({total for _, total in reported}) == 1  # one total for every phase
+    dones = [done for done, _ in reported]
+    assert dones == sorted(dones) and len(set(dones)) == len(dones)  # every phase moves the count forward
+    assert dones[0] == 0 and all(0 <= done < reported[0][1] for done in dones)
+
+
+def test_apply_progress_spreads_phases_over_one_total():
+    reported = []
+    tick = adapter._ApplyProgress(lambda done, total: reported.append((done, total)), None)
+    for size in (130, 2, 0, 65):  # a phase with nothing to walk never ticks
+        for index in range(size):
+            tick(index, size)
+    total = adapter._APPLY_PHASES * adapter._PHASE_SCALE
+    scale = adapter._PHASE_SCALE
+    assert reported == [(0, total), (64 * scale // 130, total), (128 * scale // 130, total),
+                        (scale, total), (2 * scale, total), (2 * scale + 64 * scale // 65, total)]
+    for index in range(adapter._APPLY_PHASES * 2):  # more phases than expected stay in the last share
+        tick(0, 1)
+    assert reported[-1] == ((adapter._APPLY_PHASES - 1) * scale, total)
+    silent = adapter._ApplyProgress(None, lambda: False)
+    silent(0, 1)
+    assert silent.phase == 0
+
+
 def test_apply_merge_ticks_every_64_places():
     ticks = []
     for index in range(130):

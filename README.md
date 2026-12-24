@@ -11,19 +11,18 @@ others at the kept structure before removing them.
 
 ## Features
 
-- Finds merge candidates: identical structures, structures with the same layout, and
-  *similar* structures (different sizes or members, but likely one object: see
-  below), numbered so that a group can be merged by its number.
+- Finds merge candidates in numbered groups (identical, same layout, or *similar*:
+  different sizes or members, but likely one object), so a group can be merged by
+  its number.
 - Compares two structures member by member.
-- Merges structures into one kept structure using one of three conflict policies;
-  any single conflict can be resolved differently by hand.
-- Also merges the duplicate structures the merged ones refer to (`struct_3` and
-  `struct_8` behind `struct_2.child` and `struct_7.child`), in the same step.
-- Retypes members and base structures of other structures, typedefs, data
-  variables, function types, call-site type adjustments and local variables.
-- Shows a preview before anything changes (or only the preview, applied later); the
+- Merges structures into one kept structure with one of three conflict policies; any
+  single conflict can be resolved differently by hand.
+- Merges, in the same step, the duplicate structures that the merged ones refer to
+  (`struct_3` and `struct_8` behind `struct_2.child` and `struct_7.child`).
+- Retypes every use of the merged structures (listed under What is retyped).
+- Shows a preview before anything changes, or only the preview to apply later. The
   merge is one undo step.
-- Records each merge, with its time, in the database metadata.
+- Records each merge in the database metadata (see Merge history).
 
 ## Installation
 
@@ -36,56 +35,56 @@ later with Python 3 and no other packages.
 
 All commands are in the **Plugins > Struct Merge** menu.
 
-- **Plugins > Struct Merge > Find Duplicate Structures** lists the merge candidates as numbered groups:
+- `Plugins > Struct Merge > Find Duplicate Structures` lists the merge candidates as numbered groups:
   *identical* (same layout, member names and types; references to other structures
   count as equal when those are identical too), *same layout* (same size, member
-  offsets, sizes and bit fields) and *similar* (see below). Every structure appears
-  in at most one group, and every group lists all its structures. Structures without
-  members (other than padding) are not listed. A similar group shows its score and
-  the members its structures share; a same-layout group of differently named types
-  (`Point` and `Range`) says so, because the same layout alone does not make two
-  types one.
-- **Plugins > Struct Merge > Compare Structures...** compares two structures member by member and reports
-  matching members, differences and the members found in only one of them. Types are
-  compared as types: `DWORD` and `uint32_t` match when `DWORD` is a typedef of it. An
-  inline structure and the same members written out (`struct { int x; int y; } pos`
-  and `int x; int y;`) are compared member by member, as a merge treats them, and
-  listed as written differently rather than as layout differences.
-- **Plugins > Struct Merge > Merge Structures...** asks for the structure to keep, then for the structures to
-  merge into it, one at a time or several at once by name pattern (`struct_*`).
-  Structures of the same size are listed first, and unions are only offered together
-  with unions. Closing the list after choosing at least one structure means "done".
-- **Plugins > Struct Merge > Merge Duplicate Group...** asks which group to merge (numbered as in Find
-  Duplicate Structures), lets you leave structures out of it, and asks which one to
-  keep. Structures can be left out one at a time or several at once: keep only the
-  names that match a pattern, or leave out those that match (`struct_1*`); "start
-  over" brings the whole group back. A group of more than 64 structures can be
-  narrowed down this way; otherwise its first 64 are merged.
-- **Plugins > Struct Merge > Preview Merge...** asks like Merge Structures but only shows the preview.
-  **Plugins > Struct Merge > Apply Previewed Merge** then applies the previewed merge without asking again,
-  provided the structures have not changed in the meantime.
-- **Plugins > Struct Merge > Merge Into Structure at Cursor...** and
-  **Plugins > Struct Merge > Compare Structure at Cursor With...** (right-click the data
+  offsets, sizes and bit fields) and *similar* (see Similar structures). Every
+  structure appears in at most one group, and every group lists all its structures.
+  Structures without members (other than padding) are not listed. A similar group
+  shows its score and the members its structures share; a same-layout group of
+  differently named types (`Point` and `Range`) says so, because the same layout
+  alone does not make two types one.
+- `Plugins > Struct Merge > Compare Structures...` compares two structures member by
+  member and reports matching members, differences and the members found in only one
+  of them. Types and inline structures are compared the way a merge compares them
+  (see How structures are merged); an inline structure next to the same members
+  written out is listed as written differently, not as a layout difference.
+- `Plugins > Struct Merge > Merge Structures...` asks for the structure to keep, then
+  for the structures to merge into it, one at a time or several at once by name
+  pattern (`struct_*`). Structures of the same size are listed first, and unions are
+  only offered together with unions. Closing the list after choosing at least one
+  structure means "done".
+- `Plugins > Struct Merge > Merge Duplicate Group...` asks which group to merge
+  (numbered as in Find Duplicate Structures), lets you leave structures out of it,
+  and asks which one to keep. Structures can be left out one at a time or several at
+  once: keep only the names that match a pattern, or leave out those that match
+  (`struct_1*`); "start over" brings the whole group back. A group of more than 64
+  structures can be narrowed down this way; otherwise its first 64 are merged.
+- `Plugins > Struct Merge > Preview Merge...` asks like Merge Structures but only
+  shows the preview. `Plugins > Struct Merge > Apply Previewed Merge` then applies the
+  previewed merge without asking again, provided the structures have not changed in
+  the meantime.
+- `Plugins > Struct Merge > Merge Into Structure at Cursor...` and
+  `Plugins > Struct Merge > Compare Structure at Cursor With...` (right-click the data
   variable or expression, then Plugins > Struct Merge) start from the structure of the
   data variable or expression under the cursor.
-- **Plugins > Struct Merge > Show Merge History** lists the merges done in the database.
+- `Plugins > Struct Merge > Show Merge History` lists the merges done in the database.
 
 A merge runs as a cancellable background task:
 
-1. It asks how to resolve conflicts only when members of the structures actually
-   disagree (the default policy is listed first).
+1. It asks how to resolve conflicts only when members of the structures disagree
+   (the default policy is listed first).
 2. When the structures refer to other structures that are duplicates of each other,
    it offers to merge those too.
 3. It shows the preview report: the merged layout, every conflict with the structure
-   each member came from and how it was resolved (and, listed apart, every difference
-   reconciled without losing anything), every place that will be retyped
-   (addresses are links), places whose size changes and any layout problems.
+   each member came from and how it was resolved (and, listed apart, every
+   reconciled difference), every place that will be retyped (addresses are links),
+   places whose size changes and any layout problems.
 4. When some conflicts can be resolved in more than one way, you can keep the
    resolutions shown or choose for each of them (keep one variant, keep them all in
    an inline union, or pick one of several real member names).
 5. It asks for confirmation. The question lists the first conflicts, how many
-   differences were reconciled without losing anything, what is retyped and
-   removed, and any layout problems, so the decision does not depend on reading the
+   differences were reconciled, what is retyped and removed, and any layout problems, so the decision does not depend on reading the
    report first. Answering No keeps the preview: Apply Previewed Merge applies it
    later without choosing everything again.
 
@@ -124,15 +123,14 @@ floating point and `bool`; a sized integer; a placeholder such as `void*`,
 `undefined4`, `_DWORD` or a byte array. So `Foo*` wins over `void*`.
 
 With the two *prefer* policies, members of the losing variants that do not overlap a
-kept member are added as well, so no more is dropped than necessary. Every dropped,
-renamed or combined member is listed as a conflict. Differences that the merge settles
-without losing anything are listed apart, as *reconciled*, and are not counted as
+kept member are added as well. Every dropped, renamed or combined member is listed as
+a conflict. These differences are listed apart as *reconciled* and are not counted as
 conflicts (in the report, the confirmation, the summary or the history): a real name
 replacing a generated one, another spelling of the same type, an inline structure and
 the same members written out, and inline definitions at the same place merged member
 by member. A second real name that is dropped is a conflict.
 
-Details:
+Other merge rules:
 
 - References to the merged structures inside them are treated as the same type, so
   `struct_2* next` and `struct_7* next` agree, and both become `Node* next`. The same
@@ -183,19 +181,21 @@ unrelated types. Two structures are *similar* only when all of these hold:
   subtracts 1 for every place where both have real member names and they differ
   (`count` against `size`), and divides by the member count of the smaller structure.
 
-Similar structures are grouped as long as every structure in the group stays
-compatible with every other one (no layout conflict, no incompatible types, no two
-different real structure names) and every two of them reach `similarityThreshold`,
-so a group can always be merged without layout conflicts. No member place of a
-similar group ever holds two different real member names: `id` in one structure and
-`size` in another at the same place keep them apart, however much else agrees.
-Generated names (`field_4`, `offset_8`) agree with any name but never count as
-agreement between real names, so a structure made only of `field_N` members cannot
-join two structures whose names contradict each other. A same-layout group whose own
-structures disagree in this way is listed as such but never grown into a similar
-group. The report shows, for every similar group, its score (the lowest score of any
-two of its structures) and the members found in more than one of its structures.
-The search can be turned off.
+In a similar group, every two structures meet the layout, type and structure-name
+conditions above and reach `similarityThreshold`, so the group can be merged without
+layout conflicts. Two different real member names at one place (`id` in one
+structure, `size` in another) keep the two structures out of one group, whatever
+their score.
+
+A generated name (`field_4`, `offset_8`) agrees with any name, yet it is no evidence
+that two real names agree: a structure made only of `field_N` members cannot bring
+together two structures whose names contradict each other. A same-layout group whose
+own structures disagree in this way is listed as such but is not grown into a
+similar group.
+
+For every similar group the report shows its score (the lowest score of any two of
+its structures) and the members found in more than one of its structures. The
+search can be turned off with `struct_merge.findSimilar`.
 
 ## What is retyped
 
@@ -224,8 +224,7 @@ directly or through other types, typedefs or base structures, because such a
 structure cannot have a finite size. Places that embed a merged or kept structure
 by value whose size changes are listed with the size difference; those that would
 then overlap the next member, data variable or stack variable, or grow past the end
-of their structure, are listed as *layout problems*. Their layouts are not adjusted
-automatically.
+of their structure, are listed as *layout problems* (see Limitations).
 
 Before anything is changed, the merged structures are read again; when analysis or
 another plugin changed one of them after the preview was made, the merge stops and

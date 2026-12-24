@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import os
+import re
 import sys
 
 import pytest
@@ -208,14 +209,18 @@ def test_no_personal_paths_or_attribution_in_shipped_files():
     # The patterns are assembled so that this file does not match itself.
     home = "/" + "Users" + "/"
     forbidden = (
-        "c:" + home.lower(), "c:\\" + "users\\", "c:" + "/tools/", "c:\\" + "tools\\", "/" + "home/",
+        "c:" + home.lower(), "c:\\" + "users\\", "/" + "home/",
         "appdata" + "/local/temp", "co-authored" + "-by", "generated " + "with cl" + "aude", "anthro" + "pic",
     )
+    # Any absolute drive path except the default Binary Ninja install location under Program Files.
+    drive_path = re.compile(r"(?<![a-z0-9])[a-z]:[\\/]+(?!program files)[a-z0-9_.$~-]")
     for path in _shipped_files():
         with open(path, "rb") as handle:
             text = handle.read().decode("utf-8", errors="replace").lower().replace("\\\\", "\\")
         for phrase in forbidden:
             assert phrase not in text, f"{_rel(path)} contains {phrase!r}"
+        match = drive_path.search(text)
+        assert match is None, f"{_rel(path)} contains the drive path {text[match.start():match.start() + 40]!r}"
 
 
 @pytest.mark.parametrize("path", PACKAGE_FILES + TEST_FILES, ids=_rel)

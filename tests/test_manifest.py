@@ -153,7 +153,7 @@ def test_author_minimum_version_and_dependencies(manifest):
 
 def test_manifest_file_encoding():
     raw = _read("plugin.json")
-    assert not raw.startswith("﻿") and raw.endswith("\n")
+    assert not raw.startswith("\ufeff") and raw.endswith("\n")
     json.loads(raw)
 
 
@@ -199,7 +199,7 @@ def test_ci_matrix():
     workflow = _read(os.path.join(".github", "workflows", "ci.yml"))
     assert "fail-fast: false" in workflow
     assert "os: [ubuntu-latest, windows-latest]" in workflow
-    assert "macos" not in workflow.lower()  # scarce macOS runners get cancelled under a release wave
+    assert "macos" not in workflow.lower()  # scarce macOS runners get cancelled when many repositories run CI at once
     assert 'python-version: ["3.10", "3.11", "3.12", "3.13"]' in workflow
     assert "python -m coverage run -m pytest tests/" in workflow and "python -m coverage report" in workflow
 

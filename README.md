@@ -47,7 +47,7 @@ All commands are in the **Plugins > Struct Merge** menu.
 - `Plugins > Struct Merge > Compare Structures...` compares two structures member by
   member and reports matching members, differences and the members found in only one
   of them. Types and inline structures are compared the way a merge compares them
-  (see How structures are merged); an inline structure next to the same members
+  (see How structures are merged); an inline structure compared with the same members
   written out is listed as written differently, not as a layout difference.
 - `Plugins > Struct Merge > Merge Structures...` asks for the structure to keep, then
   for the structures to merge into it, one at a time or several at once by name
@@ -66,7 +66,7 @@ All commands are in the **Plugins > Struct Merge** menu.
   the meantime.
 - `Plugins > Struct Merge > Merge Into Structure at Cursor...` and
   `Plugins > Struct Merge > Compare Structure at Cursor With...` (right-click the data
-  variable or expression, then Plugins > Struct Merge) start from the structure of the
+  variable or expression, then `Plugins > Struct Merge`) start from the structure of the
   data variable or expression under the cursor.
 - `Plugins > Struct Merge > Show Merge History` lists the merges done in the database.
 
@@ -124,7 +124,7 @@ floating point and `bool`; a sized integer; a placeholder such as `void*`,
 
 With the two *prefer* policies, members of the losing variants that do not overlap a
 kept member are added as well. Every dropped, renamed or combined member is listed as
-a conflict. These differences are listed apart as *reconciled* and are not counted as
+a conflict. The following differences are listed apart as *reconciled* and are not counted as
 conflicts (in the report, the confirmation, the summary or the history): a real name
 replacing a generated one, another spelling of the same type, an inline structure and
 the same members written out, and inline definitions at the same place merged member
